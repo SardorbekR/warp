@@ -57,7 +57,6 @@ fi
 TMP="$AGY_HOOKS.warposs-tmp"
 printf '%s' "$OLD" | jq --arg hook "$HOOK_DST" --arg entry "$ENTRY" '
     .[$entry] = {
-        SessionStart:  [ { type: "command", command: ($hook + " SessionStart"),  timeout: 5 } ],
         PreInvocation: [ { type: "command", command: ($hook + " PreInvocation"), timeout: 5 } ],
         Stop:          [ { type: "command", command: ($hook + " Stop"),          timeout: 5 } ]
     }' > "$TMP" || { rm -f "$TMP"; fail "could not build the new hooks file."; }
@@ -66,7 +65,7 @@ printf '%s' "$OLD" | jq --arg hook "$HOOK_DST" --arg entry "$ENTRY" '
 OLD_REST=$(printf '%s' "$OLD" | jq -S --arg entry "$ENTRY" 'del(.[$entry])')
 NEW_REST=$(jq -S --arg entry "$ENTRY" 'del(.[$entry])' "$TMP")
 OURS=$(jq --arg entry "$ENTRY" '.[$entry] | keys | length' "$TMP")
-if [ "$OLD_REST" != "$NEW_REST" ] || [ "$OURS" != "3" ]; then
+if [ "$OLD_REST" != "$NEW_REST" ] || [ "$OURS" != "2" ]; then
     rm -f "$TMP"
     fail "the new hooks file would change more than the warposs entry."
 fi

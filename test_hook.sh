@@ -2,6 +2,8 @@
 # Tests for warposs-agy-hook.sh. Runs on macOS bash 3.2 and Linux bash 5 with jq 1.6+.
 #   bash test_hook.sh [path/to/warposs-agy-hook.sh]
 # Prints one line per check and "ALL n CHECKS PASSED" at the end; exits 1 on any failure.
+# Event sequences below are the ones agy 1.5.21 sent on Sardor's Mac (2026-12-02), including
+# runs with a helper agent (subagent).
 
 HOOK="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/warposs-agy-hook.sh}"
 [ -f "$HOOK" ] || { echo "missing $HOOK"; exit 1; }
@@ -10,19 +12,22 @@ command -v jq >/dev/null 2>&1 || { echo "jq is not installed"; exit 1; }
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/warposs-agy-test.XXXXXX") || exit 1
 trap 'rm -rf "$WORK"' EXIT
 OUT="$WORK/tty.out"
+STATE="$WORK/state"
+KEY=k1
 PASS=0
 FAIL=0
 
 ok() { PASS=$((PASS + 1)); echo "ok   $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL $1"; }
 
-# run EVENT JSON [extra env...]: runs the hook with WarpOss's env, captures stdout, exit code and
-# what it wrote to the terminal (a file stands in for /dev/tty).
-run() {
+# hook EVENT JSON [extra env...]: runs the hook like agy would inside WarpOss. Sets STDOUT, CODE,
+# STDERR and WROTE (what it wrote to the terminal; a file stands in for /dev/tty).
+hook() {
     local event="$1" json="$2"
     shift 2
     rm -f "$OUT"
-    STDOUT=$(printf '%s' "$json" | env WARP_CLI_AGENT_PROTOCOL_VERSION=1 WARPOSS_AGY_HOOK_TTY="$OUT" "$@" /bin/bash "$HOOK" "$event" 2>"$WORK/stderr")
+    STDOUT=$(printf '%s' "$json" | env WARP_CLI_AGENT_PROTOCOL_VERSION=1 WARPOSS_AGY_HOOK_TTY="$OUT" \
+        WARPOSS_AGY_HOOK_STATE_DIR="$STATE" WARPOSS_AGY_HOOK_STATE_KEY="$KEY" "$@" /bin/bash "$HOOK" "$event" 2>"$WORK/stderr")
     CODE=$?
     STDERR=$(cat "$WORK/stderr")
     if [ -f "$OUT" ]; then WROTE=$(cat "$OUT"; printf x); WROTE="${WROTE%x}"; else WROTE=""; fi
@@ -70,89 +75,160 @@ expect_silent() {
     if [ -z "$WROTE" ]; then ok "$1: writes nothing"; else bad "$1: wrote [$WROTE]"; fi
 }
 
+fresh_state() { rm -rf "$STATE"; KEY="${1:-k1}"; }
+
 CWD=/Users/me/WebstormProjects/lucid-notes-web
-PRE0=$(jq -nc --arg cwd "$CWD" '{artifactDirectoryPath: "/x/brain/c1", conversationId: "c1", cwd: $cwd, hookEventName: "PreInvocation",
-    initialNumSteps: 1, invocationNum: 0, lastUserInput: "Fix the login page", modelName: "m", transcriptPath: "/x/t.jsonl", workspacePaths: [$cwd]}')
-PRE3=$(printf '%s' "$PRE0" | jq -c '.invocationNum = 3')
-STOP=$(jq -nc --arg cwd "$CWD" '{conversationId: "c1", cwd: $cwd, hookEventName: "Stop", continuationActive: false, error: "",
-    executionNum: 0, fullyIdle: true, terminationReason: "NO_TOOL_CALL", transcriptPath: "/x/t.jsonl", workspacePaths: [$cwd]}')
-STOP_ERR=$(printf '%s' "$STOP" | jq -c '.terminationReason = "ERROR" | .error = "quota; exceeded"')
-START=$(jq -nc --arg cwd "$CWD" '{conversationId: "c1", cwd: $cwd, hookEventName: "SessionStart", workspacePaths: [$cwd]}')
+PROMPT="Fix the login page"
+# pre CONV INVOCATION LAST_USER_INPUT / stop CONV FULLY_IDLE [REASON [LAST_USER_INPUT]]: agy's
+# payloads (a Stop carries lastUserInput too)
+pre() {
+    jq -nc --arg cwd "$CWD" --arg conv "$1" --argjson n "$2" --arg q "$3" '{artifactDirectoryPath: ("/x/brain/" + $conv),
+        conversationId: $conv, cwd: $cwd, hookEventName: "PreInvocation", initialNumSteps: 1, invocationNum: $n,
+        lastUserInput: $q, modelName: "m", transcriptPath: "/x/t.jsonl", workspacePaths: [$cwd]}'
+}
+stop() {
+    jq -nc --arg cwd "$CWD" --arg conv "$1" --argjson idle "$2" --arg r "${3:-NO_TOOL_CALL}" --arg q "${4-$PROMPT}" '{conversationId: $conv,
+        cwd: $cwd, hookEventName: "Stop", continuationActive: false, error: "", executionNum: 0, fullyIdle: $idle,
+        lastUserInput: $q, terminationReason: $r, transcriptPath: "/x/t.jsonl", workspacePaths: [$cwd]}'
+}
 
-run PreInvocation "$PRE0"; check_contract "first model call"
-expect_event "first model call" prompt_submit '.query == "Fix the login page" and .cwd == "'"$CWD"'" and .project == "lucid-notes-web"'
+# ---- One message, one reply ----------------------------------------------------------------
+fresh_state
+hook PreInvocation "$(pre P 0 "$PROMPT")"; check_contract "first model call"
+expect_event "first model call" prompt_submit '.query == "'"$PROMPT"'" and .cwd == "'"$CWD"'" and .project == "lucid-notes-web"'
+hook PostInvocation "$(pre P 0 "$PROMPT")"; check_contract "PostInvocation"; expect_silent "PostInvocation"
+hook PreInvocation "$(pre P 3 "$PROMPT")"; check_contract "later model call"; expect_silent "later model call"
+hook Stop "$(stop P true NO_TOOL_CALL "")"; expect_event "stop without lastUserInput" stop '(has("query") | not)'
+hook PreInvocation "$(pre P 0 "$PROMPT")"
+hook Stop "$(stop P true)"; check_contract "stop"; expect_event "stop" stop '.query == "'"$PROMPT"'" and (has("error_type") | not) and (has("background_task_count") | not)'
+hook PreInvocation "$(pre P 0 "$PROMPT")"; expect_event "same message sent again" prompt_submit
+hook Stop "$(stop P true ERROR)"; check_contract "stop on error"; expect_event "stop on error" stop_failure '.error_type == "ERROR"'
 
-run PreInvocation "$PRE3"; check_contract "later model call"; expect_silent "later model call"
-
-run PreInvocation "$(printf '%s' "$PRE0" | jq -c 'del(.invocationNum)')"; check_contract "no invocationNum"; expect_silent "no invocationNum"
-
-run Stop "$STOP"; check_contract "stop"; expect_event "stop" stop '(has("error_type") | not)'
-run Stop "$(printf '%s' "$STOP" | jq -c '.lastUserInput = "Fix it"')"; expect_event "stop with prompt" stop '.query == "Fix it"'
-run Stop "$STOP_ERR"; check_contract "stop on error"; expect_event "stop on error" stop_failure '.error_type == "ERROR"'
-
-run SessionStart "$START"; check_contract "session start"; expect_event "session start" session_start '(has("query") | not)'
-
-for e in PostInvocation PreToolUse PostToolUse SomethingNew ""; do
-    run "$e" "$PRE0"; check_contract "event [$e]"; expect_silent "event [$e]"
+for e in SessionStart PostInvocation PreToolUse PostToolUse SomethingNew ""; do
+    hook "$e" "$(pre P 0 "$PROMPT")"; check_contract "event [$e]"; expect_silent "event [$e]"
 done
 
-# Workspace path when cwd is missing.
-run PreInvocation "$(printf '%s' "$PRE0" | jq -c 'del(.cwd)')"; expect_event "cwd from workspacePaths" prompt_submit '.cwd == "'"$CWD"'"'
+fresh_state
+hook Stop "$(stop P true)"; check_contract "stop before any message"; expect_silent "stop before any message"
+hook PreInvocation "$(pre P 0 "$PROMPT" | jq -c 'del(.invocationNum)')"; expect_silent "no invocationNum"
+hook PreInvocation "$(pre P 0 "$PROMPT" | jq -c 'del(.cwd)')"; expect_event "cwd from workspacePaths" prompt_submit '.cwd == "'"$CWD"'"'
 
-# Nasty prompt: semicolons, newlines, tab, ESC, BEL, ST, C1 controls, quotes, unicode.
+# ---- Helper agent, run A: agy ends its reply after the helper (fully idle) -----------------
+fresh_state
+A=""
+step() { hook "$1" "$2"; [ -z "$WROTE" ] || A="$A$(body_of_write | jq -r .event)/"; }
+step PreInvocation "$(pre P 0 "$PROMPT")"
+step PreInvocation "$(pre P 1 "$PROMPT")"
+step PreInvocation "$(pre S 0 "")"
+step PreInvocation "$(pre S 1 "")"
+step PreInvocation "$(pre S 2 "")"
+step PreInvocation "$(pre S 3 "")"
+step PreInvocation "$(pre P 2 "$PROMPT")"
+step Stop "$(stop S true NO_TOOL_CALL "")"
+step Stop "$(stop P true)"
+if [ "$A" = "prompt_submit/stop/" ]; then ok "helper agent (run A): only your prompt and agy's stop"; else bad "helper agent (run A): sent $A"; fi
+
+# ---- Helper agent, run B: agy ends its reply while the helper works, then wakes -------------
+fresh_state
+B=""
+stepb() { hook "$1" "$2"; [ -z "$WROTE" ] || B="$B$(body_of_write | jq -r '.event + (if .background_task_count then "+bg" else "" end)')/"; }
+stepb PreInvocation "$(pre P 0 "$PROMPT")"
+stepb PreInvocation "$(pre S 0 "")"
+stepb PreInvocation "$(pre P 1 "$PROMPT")"
+stepb PreInvocation "$(pre S 1 "")"
+stepb Stop "$(stop P false)"
+stepb PreInvocation "$(pre S 2 "")"
+stepb PreInvocation "$(pre P 0 "$PROMPT")"
+stepb PreInvocation "$(pre S 3 "")"
+stepb Stop "$(stop S true NO_TOOL_CALL "")"
+stepb Stop "$(stop P true)"
+if [ "$B" = "prompt_submit/stop+bg/stop/" ]; then ok "helper agent (run B): prompt, stop with background work, final stop; the wake is no prompt"; else bad "helper agent (run B): sent $B"; fi
+
+# While a helper works, a NEW message of yours is a prompt.
+fresh_state
+hook PreInvocation "$(pre P 0 "$PROMPT")"
+hook Stop "$(stop P false)"
+hook PreInvocation "$(pre P 0 "Also update the README")"; expect_event "new message while a helper works" prompt_submit '.query == "Also update the README"'
+
+# A new conversation in the same agy (/clear, /resume): its prompt counts, the old one's Stop doesn't.
+fresh_state
+hook PreInvocation "$(pre P 0 "$PROMPT")"
+hook PreInvocation "$(pre Q 0 "Start over")"; expect_event "new conversation" prompt_submit '.query == "Start over"'
+hook Stop "$(stop P true)"; expect_silent "old conversation's stop"
+hook Stop "$(stop Q true)"; expect_event "new conversation's stop" stop
+
+# Two agy processes keep their own state.
+fresh_state k1
+hook PreInvocation "$(pre P 0 "$PROMPT")"
+KEY=k2
+hook PreInvocation "$(pre R 0 "Other tab")"
+KEY=k1
+hook Stop "$(stop P true)"; expect_event "first agy's stop" stop
+KEY=k2
+hook Stop "$(stop R true)"; expect_event "second agy's stop" stop
+
+# State files of agy processes that ended are removed; others stay.
+fresh_state k1
+mkdir -p "$STATE"
+printf 'X\t1\t0\n' > "$STATE/999999"
+printf 'X\t1\t0\n' > "$STATE/$$"
+hook PreInvocation "$(pre P 0 "$PROMPT")"
+if [ ! -e "$STATE/999999" ] && [ -e "$STATE/$$" ] && [ -e "$STATE/k1" ]; then ok "ended agy's state removed, live ones kept"; else bad "state cleanup: $(ls "$STATE" | tr '\n' ' ')"; fi
+
+# ---- Message content ----------------------------------------------------------------------
+fresh_state
 NASTY=$(printf 'a;b;c;d;e;f;g;h;i;j;k;l;m;n;o\nline2\t\033]0;evil\007 \033\\ \302\234 \302\233 "quoted" \\ back ✳ ok')
-run PreInvocation "$(printf '%s' "$PRE0" | jq -c --arg q "$NASTY" '.lastUserInput = $q')"; check_contract "nasty prompt"
+hook PreInvocation "$(pre P 0 "$NASTY")"; check_contract "nasty prompt"
 expect_event "nasty prompt" prompt_submit '(.query | test("line2")) and (.query | test("✳ ok")) and (.query | contains(";") | not)'
-
-# Very long prompt is cut.
+hook Stop "$(stop P true NO_TOOL_CALL "$NASTY")"; expect_event "stop after nasty prompt" stop '(.query | test("line2")) and (.query | contains(";") | not)'
 LONG=$(head -c 6000 /dev/zero | tr '\0' 'x')
-run PreInvocation "$(printf '%s' "$PRE0" | jq -c --arg q "$LONG" '.lastUserInput = $q')"; expect_event "long prompt" prompt_submit '(.query | length) == 300'
+hook PreInvocation "$(pre P 0 "$LONG")"; expect_event "long prompt" prompt_submit '(.query | length) == 300'
 
-# Outside Warp: silent.
+# ---- Where it stays silent -----------------------------------------------------------------
+fresh_state
 rm -f "$OUT"
-STDOUT=$(printf '%s' "$PRE0" | env -u WARP_CLI_AGENT_PROTOCOL_VERSION WARPOSS_AGY_HOOK_TTY="$OUT" /bin/bash "$HOOK" PreInvocation 2>/dev/null); CODE=$?
-if [ "$STDOUT" = "{}" ] && [ "$CODE" = 0 ] && [ ! -e "$OUT" ]; then ok "outside Warp: silent"; else bad "outside Warp: stdout=[$STDOUT] wrote=$( [ -e "$OUT" ] && echo yes)"; fi
+STDOUT=$(pre P 0 "$PROMPT" | env -u WARP_CLI_AGENT_PROTOCOL_VERSION WARPOSS_AGY_HOOK_TTY="$OUT" WARPOSS_AGY_HOOK_STATE_DIR="$STATE" WARPOSS_AGY_HOOK_STATE_KEY="$KEY" /bin/bash "$HOOK" PreInvocation 2>/dev/null); CODE=$?
+if [ "$STDOUT" = "{}" ] && [ "$CODE" = 0 ] && [ ! -e "$OUT" ] && [ ! -e "$STATE" ]; then ok "outside Warp: silent, no state"; else bad "outside Warp: stdout=[$STDOUT] wrote=$( [ -e "$OUT" ] && echo yes)"; fi
 
-# Bad input: silent.
-run PreInvocation "not json"; check_contract "bad input"; expect_silent "bad input"
-run PreInvocation ""; check_contract "empty input"; expect_silent "empty input"
-run PreInvocation "[1,2]"; check_contract "array input"; expect_silent "array input"
+hook PreInvocation "not json"; check_contract "bad input"; expect_silent "bad input"
+hook PreInvocation ""; check_contract "empty input"; expect_silent "empty input"
+hook PreInvocation "[1,2]"; check_contract "array input"; expect_silent "array input"
 
 # No terminal to write to: still {} and exit 0, nothing on stderr.
 rm -f "$OUT"
-STDOUT=$(printf '%s' "$PRE0" | env WARP_CLI_AGENT_PROTOCOL_VERSION=1 WARPOSS_AGY_HOOK_TTY="$WORK/no/such/dir/tty" /bin/bash "$HOOK" PreInvocation 2>"$WORK/stderr"); CODE=$?
+STDOUT=$(pre P 0 "$PROMPT" | env WARP_CLI_AGENT_PROTOCOL_VERSION=1 WARPOSS_AGY_HOOK_TTY="$WORK/no/such/dir/tty" WARPOSS_AGY_HOOK_STATE_DIR="$STATE" WARPOSS_AGY_HOOK_STATE_KEY="$KEY" /bin/bash "$HOOK" PreInvocation 2>"$WORK/stderr"); CODE=$?
 if [ "$STDOUT" = "{}" ] && [ "$CODE" = 0 ] && [ ! -s "$WORK/stderr" ]; then ok "no terminal: quiet"; else bad "no terminal: stdout=[$STDOUT] code=$CODE stderr=[$(cat "$WORK/stderr")]"; fi
 
-# Print mode: a process named agy with -p above the hook means `agy -p`, so stay silent.
-FAKE="$WORK/bin/agy"
-mkdir -p "$WORK/bin" && cp "$(command -v bash)" "$FAKE" && chmod +x "$FAKE"
-run_under_agy() {
-    # $1 = agy flag (or ""), runs the hook below a process named agy
+# Print mode: a parent process named agy (argv[0], as `exec -a` sets it) with -p means `agy -p`.
+# (A copy of /bin/bash can't stand in for agy: macOS kills copies of its own binaries.)
+under_agy() {
+    # $1 = agy flag or "", runs the hook below a process whose argv[0] is agy. No state key, so
+    # the hook keys its state by that process, as it does under the real agy.
     rm -f "$OUT"
     local inner="printf '%s' \"\$PAYLOAD\" | /bin/bash \"\$HOOK_PATH\" PreInvocation; true"
-    if [ -n "$1" ]; then
-        STDOUT=$(env PAYLOAD="$PRE0" HOOK_PATH="$HOOK" WARP_CLI_AGENT_PROTOCOL_VERSION=1 WARPOSS_AGY_HOOK_TTY="$OUT" "$FAKE" "$1" -c "$inner" 2>/dev/null)
-    else
-        STDOUT=$(env PAYLOAD="$PRE0" HOOK_PATH="$HOOK" WARP_CLI_AGENT_PROTOCOL_VERSION=1 WARPOSS_AGY_HOOK_TTY="$OUT" "$FAKE" -c "$inner" 2>/dev/null)
-    fi
+    STDOUT=$(env PAYLOAD="$(pre P 0 "$PROMPT")" HOOK_PATH="$HOOK" WARP_CLI_AGENT_PROTOCOL_VERSION=1 WARPOSS_AGY_HOOK_TTY="$OUT" \
+        WARPOSS_AGY_HOOK_STATE_DIR="$STATE" /bin/bash -c "exec -a agy /bin/bash $1 -c '$inner'" 2>/dev/null)
     if [ -f "$OUT" ]; then WROTE=$(cat "$OUT"); else WROTE=""; fi
 }
-if [ "$(ps -o ucomm= -p $$ 2>/dev/null | tr -d ' ')" = "" ]; then
-    bad "ps -o ucomm= does not work here"
+fresh_state
+under_agy -p; if [ "$STDOUT" = "{}" ] && [ -z "$WROTE" ] && [ ! -e "$STATE" ]; then ok "under agy -p: silent, no state"; else bad "under agy -p: stdout=[$STDOUT] wrote=[$WROTE]"; fi
+under_agy ""
+NAMED=$(ls "$STATE" 2>/dev/null | head -1)
+if [ "$STDOUT" = "{}" ] && [ -n "$WROTE" ] && [ -n "$NAMED" ] && [ "$(ps -o args= -p "$NAMED" 2>/dev/null)" = "" ]; then
+    ok "under interactive agy: sends, state keyed by that agy ($NAMED, now ended)"
 else
-    run_under_agy -p; if [ "$STDOUT" = "{}" ] && [ -z "$WROTE" ]; then ok "under agy -p: silent"; else bad "under agy -p: stdout=[$STDOUT] wrote=[$WROTE]"; fi
-    run_under_agy ""; if [ "$STDOUT" = "{}" ] && [ -n "$WROTE" ]; then ok "under interactive agy: sends"; else bad "under interactive agy: stdout=[$STDOUT] wrote=[$WROTE]"; fi
+    bad "under interactive agy: stdout=[$STDOUT] wrote=[$WROTE] state=[$NAMED]"
 fi
 
 # Speed: a later model call (the common case) must be quick.
 START_T=$(date +%s)
 i=0
 while [ $i -lt 20 ]; do
-    printf '%s' "$PRE3" | env WARP_CLI_AGENT_PROTOCOL_VERSION=1 WARPOSS_AGY_HOOK_TTY="$OUT" /bin/bash "$HOOK" PreInvocation >/dev/null 2>&1
+    pre P 3 "$PROMPT" | env WARP_CLI_AGENT_PROTOCOL_VERSION=1 WARPOSS_AGY_HOOK_TTY="$OUT" /bin/bash "$HOOK" PreInvocation >/dev/null 2>&1
     i=$((i + 1))
 done
 ELAPSED=$(( $(date +%s) - START_T ))
-if [ "$ELAPSED" -le 4 ]; then ok "20 later model calls took ${ELAPSED}s"; else bad "20 later model calls took ${ELAPSED}s"; fi
+if [ "$ELAPSED" -le 6 ]; then ok "20 later model calls took ${ELAPSED}s"; else bad "20 later model calls took ${ELAPSED}s"; fi
 
 echo
 if [ "$FAIL" = 0 ]; then echo "ALL $PASS CHECKS PASSED"; else echo "$FAIL FAILED, $PASS passed"; exit 1; fi

@@ -39,4 +39,10 @@ if [ -e "$HOOK_DST" ]; then
     rmdir "$DEST_DIR" 2>/dev/null || true
     echo "Removed $HOOK_DST"
 fi
+# The hook's notes on running agy processes (one tiny file each).
+STATE_DIR="${TMPDIR:-/tmp}/warposs-agy-hook"
+if [ -d "$STATE_DIR" ]; then
+    rm -f "$STATE_DIR"/* 2>/dev/null || true
+    rmdir "$STATE_DIR" 2>/dev/null || true
+fi
 echo "Done. Restart an agy that is already running to drop the hook."
