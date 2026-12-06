@@ -6,6 +6,11 @@
       "name": "queue",
       "source": "./queue",
       "description": "Cmd+Enter while Claude works queues the prompt until Claude finishes; Enter sends it now, as always."
+    },
+    {
+      "name": "jump",
+      "source": "./jump",
+      "description": "Marks Claude's replies and your prompts with a colored bar; Option+Up/Down jumps between them, skipping tool calls, output and diffs."
     }
   ]
 }

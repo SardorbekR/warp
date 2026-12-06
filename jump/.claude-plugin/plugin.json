@@ -1,0 +1,9 @@
+{
+  "name": "jump",
+  "version": "0.1.0",
+  "description": "Marks Claude's replies and your prompts with a colored bar, and Option+Up/Down jumps between them, skipping tool calls, output and diffs.",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "SardorbekR"
+  }
+}
