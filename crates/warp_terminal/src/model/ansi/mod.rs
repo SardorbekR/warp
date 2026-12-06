@@ -14,6 +14,7 @@ pub mod control_sequence_parameters;
 mod dcs_hooks;
 mod handler;
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::time::Duration;
 use std::{io, str};
@@ -28,7 +29,12 @@ use instant::Instant;
 use itertools::Itertools;
 use lazy_static::lazy_static;
 use log::debug;
+use serde::de::IgnoredAny;
+use serde_json::value::RawValue;
 use vte::{Params, Parser as VteParser, Perform as VtePerform};
+use warp_core::cli_agent_protocol::{
+    CLI_AGENT_NOTIFICATION_SENTINEL, CLI_AGENT_PROTOCOL_VERSION, CLIAgentNotification,
+};
 use warp_core::features::FeatureFlag;
 use warp_core::{safe_debug, safe_error, safe_warn};
 use warp_errors::report_error;
@@ -60,6 +66,39 @@ const WARP_RESET_GRID_OSC_MARKER: &[u8] = b"9279";
 /// Note that this can be reset during a synchronized output update if another
 /// 'Set Mode' escape sequence is processed.
 const SYNC_OUTPUT_MAX_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// How long after a CLI agent notification was cut short its continuation is still awaited.
+const SPLIT_NOTIFICATION_WINDOW: Duration = Duration::from_secs(2);
+
+/// How long text held back as a possible continuation may wait for its next byte before it is
+/// drawn as ordinary output.
+const SPLIT_NOTIFICATION_HOLD_MAX: Duration = Duration::from_millis(150);
+
+/// The most bytes a cut notification plus its held continuation may occupy.
+const SPLIT_NOTIFICATION_MAX_BYTES: usize = 8 * 1024;
+
+/// Top-level fields of [`CLIAgentNotification`]. A rejoined notification may contain no others.
+const CLI_AGENT_NOTIFICATION_FIELDS: &[&str] = &[
+    "v",
+    "agent",
+    "event",
+    "session_id",
+    "cwd",
+    "project",
+    "query",
+    "response",
+    "transcript_path",
+    "summary",
+    "tool_name",
+    "tool_input",
+    "plugin_version",
+    "error_type",
+    "background_task_count",
+    "session_cron_count",
+];
+
+/// Agents whose notifications may be rejoined.
+const SPLIT_NOTIFICATION_AGENTS: &[&str] = &["claude", "codex", "agy"];
 
 lazy_static! {
     /// The maximum number of bytes that can be processed in a single synchronized update.
@@ -327,6 +366,162 @@ impl SyncOutputState {
     }
 }
 
+/// Recovery of a CLI agent notification (OSC 777 `warp://cli-agent`) that another writer on the
+/// same terminal cut in half.
+///
+/// An agent's hook and the agent's own screen output reach the PTY through separate writers
+/// (Codex's hook is a separate process; Claude Code queues partial writes under backpressure).
+/// When the terminal reads slowly, a frame's escape sequence can land inside the notification. The
+/// parser then ends the OSC early, and the rest of the JSON arrives as plain text that would be
+/// printed at the cursor, which agents park in their input box. Recovery holds such text back and,
+/// when the BEL that ended the original notification arrives, delivers the whole notification
+/// instead of drawing its tail.
+#[derive(Default)]
+struct SplitNotificationRecovery {
+    watch: Option<SplitNotificationWatch>,
+    /// Identity fields of the last complete notification on this terminal, which a rejoin that
+    /// splices inside one of those values must reproduce.
+    identity: Option<AgentIdentity>,
+    /// Set while a synchronized output frame is replayed. Its bytes never start, extend or teach a
+    /// watch, because markers stripped from the frame no longer separate them.
+    bypass: bool,
+    /// The OSC being parsed began inside a replayed frame.
+    skip_next_osc: bool,
+}
+
+struct SplitNotificationWatch {
+    /// The notification body received before the cut.
+    head: Vec<u8>,
+    cut_at: Instant,
+    /// Printable bytes received since the last control byte, not yet given to the parser.
+    held: Vec<u8>,
+    held_since: Option<Instant>,
+    /// The byte after the ESC that ended the OSC has not been seen yet: `ESC \` is a real string
+    /// terminator, not a cut.
+    awaiting_terminator_check: bool,
+    /// The held bytes belong to an earlier batch that already finished byte processing.
+    held_crossed_batch: bool,
+}
+
+impl SplitNotificationWatch {
+    fn new(head: Vec<u8>) -> Self {
+        Self {
+            head,
+            cut_at: Instant::now(),
+            held: Vec::new(),
+            held_since: None,
+            awaiting_terminator_check: true,
+            held_crossed_batch: false,
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        let window_end = self.cut_at + SPLIT_NOTIFICATION_WINDOW;
+        match self.held_since {
+            Some(held_since) => window_end.min(held_since + SPLIT_NOTIFICATION_HOLD_MAX),
+            None => window_end,
+        }
+    }
+
+    fn joined(&self) -> Vec<u8> {
+        [self.head.as_slice(), self.held.as_slice()].concat()
+    }
+
+    /// Whether the held bytes provably cannot start the continuation, so the watch may outlive
+    /// drawing them.
+    fn held_cannot_continue_head(&self) -> bool {
+        matches!(
+            serde_json::from_slice::<IgnoredAny>(&self.joined()),
+            Err(err) if err.is_syntax()
+        )
+    }
+
+    /// Returns the whole notification body if the held bytes are exactly its missing rest.
+    fn rejoined_body(&self, identity: Option<&AgentIdentity>) -> Option<String> {
+        let body = String::from_utf8(self.joined()).ok()?;
+        let notification: CLIAgentNotification = serde_json::from_str(&body).ok()?;
+        if notification.v.unwrap_or(CLI_AGENT_PROTOCOL_VERSION) != CLI_AGENT_PROTOCOL_VERSION
+            || !notification
+                .agent
+                .as_deref()
+                .is_some_and(|agent| SPLIT_NOTIFICATION_AGENTS.contains(&agent))
+        {
+            return None;
+        }
+
+        let cut = self.head.len();
+        let cut_inside = {
+            let fields: BTreeMap<&str, &RawValue> = serde_json::from_str(&body).ok()?;
+            let base = body.as_ptr() as usize;
+            let mut cut_inside = None;
+            for (key, value) in fields {
+                if !CLI_AGENT_NOTIFICATION_FIELDS.contains(&key) {
+                    return None;
+                }
+                let start = value.get().as_ptr() as usize - base;
+                let end = start + value.get().len();
+                if start < cut && cut < end {
+                    cut_inside = Some(key.to_owned());
+                }
+            }
+            cut_inside
+        };
+
+        match cut_inside.as_deref() {
+            // Between tokens, text printed by the interrupting writer right before the real rest
+            // would only survive as padding, which compact agent JSON never has.
+            None => {
+                let bytes = body.as_bytes();
+                if is_json_whitespace(bytes[cut - 1]) || is_json_whitespace(bytes[cut]) {
+                    return None;
+                }
+            }
+            // Inside a value, foreign text could splice in unnoticed, so only identity values this
+            // terminal has already seen whole are trusted.
+            Some(key) => {
+                let identity = identity?;
+                if identity.agent != notification.agent {
+                    return None;
+                }
+                let (expected, actual) = match key {
+                    "session_id" => (&identity.session_id, &notification.session_id),
+                    "cwd" => (&identity.cwd, &notification.cwd),
+                    "project" => (&identity.project, &notification.project),
+                    _ => return None,
+                };
+                if !matches!(expected.as_deref(), Some(value) if !value.is_empty())
+                    || expected != actual
+                {
+                    return None;
+                }
+            }
+        }
+        Some(body)
+    }
+}
+
+fn is_json_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+struct AgentIdentity {
+    agent: Option<String>,
+    session_id: Option<String>,
+    cwd: Option<String>,
+    project: Option<String>,
+}
+
+impl From<CLIAgentNotification> for AgentIdentity {
+    fn from(notification: CLIAgentNotification) -> Self {
+        Self {
+            agent: notification.agent,
+            session_id: notification.session_id,
+            cwd: notification.cwd,
+            project: notification.project,
+        }
+    }
+}
+
 /// Input to the ANSI processor.
 #[derive(Copy, Clone)]
 pub struct ProcessorInput<'a> {
@@ -363,6 +558,8 @@ struct ProcessorState {
     dcs_data: DcsData,
     apc_data: Vec<u8>,
     sync_output: SyncOutputState,
+    /// `None` when this processor does not recover split CLI agent notifications.
+    split_notification: Option<SplitNotificationRecovery>,
 }
 
 /// The processor wraps a [`VteParser`] to ultimately call methods on a Handler.
@@ -379,6 +576,7 @@ impl Default for Processor {
                 dcs_data: DcsData::default(),
                 apc_data: vec![],
                 sync_output: SyncOutputState::Inactive,
+                split_notification: None,
             },
             parser: VteParser::new(),
         }
@@ -388,6 +586,15 @@ impl Default for Processor {
 impl Processor {
     pub fn new() -> Processor {
         Default::default()
+    }
+
+    /// Creates a processor that keeps the tail of a cut CLI agent notification off the screen and
+    /// still delivers the notification. Its owner must release held text once
+    /// [`Self::held_text_remaining_timeout`] runs out, and before the terminal exits.
+    pub fn with_split_notification_recovery() -> Processor {
+        let mut processor = Processor::default();
+        processor.state.split_notification = Some(SplitNotificationRecovery::default());
+        processor
     }
 
     /// Advance the parser by a series of bytes. If the addition of the bytes trigger any actions,
@@ -431,6 +638,11 @@ impl Processor {
                     break;
                 }
             }
+            if let Some(watch) = self.split_notification_watch_mut()
+                && !watch.held.is_empty()
+            {
+                watch.held_crossed_batch = true;
+            }
             handler.on_finish_byte_processing(&ProcessorInput {
                 bytes: &bytes[..remaining_bytes_index],
                 ..input
@@ -454,7 +666,12 @@ impl Processor {
             // improve performance: while the performer ctor is cheap, there is still a non-zero cost
             // that adds up if we do this per-byte. Implementing this is a challenge due to the fact
             // that the performer requires a mutable reference to [`ProcessorState`].
-            let mut performer = Performer::new(&mut self.state, handler, writer);
+            if self.split_notification_watch_mut().is_some()
+                && self.recover_split_notification(handler, writer, byte)
+            {
+                return;
+            }
+            let mut performer = Performer::new(&mut self.state, handler, writer, byte);
             self.parser.advance(&mut performer, byte);
             return;
         };
@@ -497,6 +714,12 @@ impl Processor {
             return;
         };
 
+        let previous_bypass = self
+            .state
+            .split_notification
+            .as_mut()
+            .map(|recovery| std::mem::replace(&mut recovery.bypass, true));
+
         // Process all synchronized bytes.
         self.parse_bytes_internal(
             handler,
@@ -506,6 +729,12 @@ impl Processor {
             },
             writer,
         );
+
+        let in_osc_string = self.parser.is_in_osc_string();
+        if let Some(recovery) = self.state.split_notification.as_mut() {
+            recovery.bypass = previous_bypass.unwrap_or_default();
+            recovery.skip_next_osc |= in_osc_string;
+        }
 
         // Report that the update finished. We do this explicitly here rather than relying on
         // the 'Set Mode' escape sequence because we could have terminated the update due
@@ -525,6 +754,139 @@ impl Processor {
     pub fn sync_output_remaining_timeout(&self) -> Option<Duration> {
         self.state.sync_output.remaining_timeout()
     }
+
+    /// Returns how long text held back as the possible rest of a cut CLI agent notification may
+    /// still wait before it must be released, if any text is held.
+    pub fn held_text_remaining_timeout(&self) -> Option<Duration> {
+        let watch = self.state.split_notification.as_ref()?.watch.as_ref()?;
+        watch.held_since?;
+        Some(watch.deadline().saturating_duration_since(Instant::now()))
+    }
+
+    /// Draws any text held back as the possible rest of a cut CLI agent notification, and stops
+    /// awaiting that rest. Returns whether any text was drawn.
+    pub fn release_held_text<H, W>(&mut self, handler: &mut H, writer: &mut W) -> bool
+    where
+        H: Handler,
+        W: io::Write,
+    {
+        let Some(watch) = self
+            .state
+            .split_notification
+            .as_mut()
+            .and_then(|recovery| recovery.watch.take())
+        else {
+            return false;
+        };
+        if watch.held.is_empty() {
+            return false;
+        }
+        self.replay_held(handler, writer, &watch.held, true);
+        true
+    }
+
+    fn split_notification_watch_mut(&mut self) -> Option<&mut SplitNotificationWatch> {
+        self.state.split_notification.as_mut()?.watch.as_mut()
+    }
+
+    /// Holds back printable bytes that may be the rest of a cut CLI agent notification, and
+    /// delivers the notification once its BEL arrives. Returns whether `byte` was consumed.
+    fn recover_split_notification<H, W>(
+        &mut self,
+        handler: &mut H,
+        writer: &mut W,
+        byte: u8,
+    ) -> bool
+    where
+        H: Handler,
+        W: io::Write,
+    {
+        let is_ground = self.parser.is_ground();
+        let Some(recovery) = self.state.split_notification.as_mut() else {
+            return false;
+        };
+        if recovery.bypass {
+            return false;
+        }
+        let Some(watch) = recovery.watch.as_mut() else {
+            return false;
+        };
+
+        if std::mem::take(&mut watch.awaiting_terminator_check) && byte == b'\\' {
+            recovery.watch = None;
+            return false;
+        }
+
+        let now = Instant::now();
+        let expired = now >= watch.deadline();
+        // Held bytes never reach the parser, so it stays in the ground state while they accumulate.
+        let is_text = is_ground && (matches!(byte, 0x20..=0x7e) || byte >= 0x80);
+        if is_text && !expired && watch.head.len() + watch.held.len() < SPLIT_NOTIFICATION_MAX_BYTES
+        {
+            if watch.held.is_empty() {
+                watch.held_since = Some(now);
+            }
+            watch.held.push(byte);
+            return true;
+        }
+        if watch.held.is_empty() {
+            if expired {
+                recovery.watch = None;
+            }
+            return false;
+        }
+
+        if byte == C0::BEL
+            && !expired
+            && let Some(body) = watch.rejoined_body(recovery.identity.as_ref())
+        {
+            log::info!(
+                "Rejoined an OSC 777 notification that other output cut short; kept {} bytes of it off screen",
+                watch.held.len()
+            );
+            log::info!(
+                "Received OSC 777 notification: title=Some({CLI_AGENT_NOTIFICATION_SENTINEL:?}), body={body}"
+            );
+            recovery.watch = None;
+            handler.pluggable_notification(Some(CLI_AGENT_NOTIFICATION_SENTINEL.to_owned()), body);
+            return true;
+        }
+
+        let keep_watching = !is_text && !expired && watch.held_cannot_continue_head();
+        let held = std::mem::take(&mut watch.held);
+        let held_crossed_batch = std::mem::take(&mut watch.held_crossed_batch);
+        watch.held_since = None;
+        if !keep_watching {
+            recovery.watch = None;
+        }
+        self.replay_held(handler, writer, &held, held_crossed_batch);
+        false
+    }
+
+    /// Gives held-back bytes to the parser as ordinary output. When `finish_batch` is set they
+    /// belong to a batch that already finished byte processing, so it is finished again for them
+    /// before anything that follows can change the active grid.
+    fn replay_held<H, W>(
+        &mut self,
+        handler: &mut H,
+        writer: &mut W,
+        held: &[u8],
+        finish_batch: bool,
+    ) where
+        H: Handler,
+        W: io::Write,
+    {
+        for &byte in held {
+            let mut performer = Performer::new(&mut self.state, handler, writer, byte);
+            self.parser.advance(&mut performer, byte);
+        }
+        if finish_batch {
+            handler.on_finish_byte_processing(&ProcessorInput {
+                bytes: &[],
+                is_synchronized_output_frame: true,
+            });
+        }
+    }
 }
 
 /// Helper type that implements [`VtePerform`].
@@ -535,6 +897,8 @@ struct Performer<'a, H: Handler, W: io::Write> {
     state: &'a mut ProcessorState,
     handler: &'a mut H,
     writer: &'a mut W,
+    /// The byte the parser is advancing over.
+    byte: u8,
 }
 
 impl<'a, H: Handler + 'a, W: io::Write> Performer<'a, H, W> {
@@ -544,11 +908,65 @@ impl<'a, H: Handler + 'a, W: io::Write> Performer<'a, H, W> {
         state: &'b mut ProcessorState,
         handler: &'b mut H,
         writer: &'b mut W,
+        byte: u8,
     ) -> Performer<'b, H, W> {
         Performer {
             state,
             handler,
             writer,
+            byte,
+        }
+    }
+
+    /// Records a CLI agent notification for split recovery. Returns whether it was cut short and
+    /// now awaits its rest, in which case it must not be dispatched.
+    fn track_cli_agent_notification(
+        &mut self,
+        body_params: &[&[u8]],
+        began_in_replay: bool,
+    ) -> bool {
+        let Some(recovery) = self.state.split_notification.as_mut() else {
+            return false;
+        };
+        // Any later notification is newer than a cut one still awaiting its rest.
+        recovery.watch = None;
+        let len = body_params
+            .iter()
+            .map(|param| param.len() + 1)
+            .sum::<usize>();
+        if len > SPLIT_NOTIFICATION_MAX_BYTES {
+            return false;
+        }
+        let body = body_params.join(&b';');
+        match serde_json::from_slice::<CLIAgentNotification>(&body) {
+            Ok(notification) => {
+                if !recovery.bypass && !began_in_replay {
+                    recovery.identity = Some(notification.into());
+                }
+                false
+            }
+            Err(err)
+                if err.is_eof()
+                    && self.byte == C0::ESC
+                    && !recovery.bypass
+                    && !began_in_replay
+                    && body.first() == Some(&b'{') =>
+            {
+                log::warn!(
+                    "OSC 777 notification was cut short by other output after {} bytes; awaiting the rest: {}",
+                    body.len(),
+                    String::from_utf8_lossy(&body)
+                );
+                recovery.watch = Some(SplitNotificationWatch::new(body));
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn retire_split_notification_watch(&mut self) {
+        if let Some(recovery) = self.state.split_notification.as_mut() {
+            recovery.watch = None;
         }
     }
 
@@ -583,6 +1001,7 @@ impl<'a, H: Handler + 'a, W: io::Write> Performer<'a, H, W> {
     /// Calls the appropriate `ansi::Handler` function according to the given hook. This function
     /// assumes that the hook was encoded originally.
     fn handle_decoded_hook(&mut self, hook: Result<DProtoHook, serde_json::Error>) {
+        self.retire_split_notification_watch();
         if let Ok(ref hook) = hook
             && !self.validate_hook_session_id(hook)
         {
@@ -629,6 +1048,7 @@ impl<'a, H: Handler + 'a, W: io::Write> Performer<'a, H, W> {
     /// Calls the appropriate `ansi::Handler` function according to the given hook. This function
     /// assumes that the hook was never encoded.
     fn handle_unencoded_hook(&mut self, hook: Result<DProtoHook, serde_json::Error>) {
+        self.retire_split_notification_watch();
         // Currently, only the `SourcedRcFileForWarp`, `InitShell`, and `InitSubshell` DCS's may
         // be emitted without hex-encoding -- other DCS hooks should be sent hex-encoded.
         // This is because we can guarantee that theses RC file hook don't contain non-ASCII chars
@@ -814,6 +1234,12 @@ where
                 line!()
             );
         }
+
+        let began_in_replay = self
+            .state
+            .split_notification
+            .as_mut()
+            .is_some_and(|recovery| std::mem::take(&mut recovery.skip_next_osc));
 
         if params.is_empty() || params[0].is_empty() {
             return;
@@ -1048,6 +1474,12 @@ where
                                 .to_owned()
                         })
                         .unwrap_or_default();
+                    // Raw parameters, because a cut can fall inside a UTF-8 character.
+                    if title.as_deref() == Some(CLI_AGENT_NOTIFICATION_SENTINEL)
+                        && self.track_cli_agent_notification(&params[3..], began_in_replay)
+                    {
+                        return;
+                    }
                     if !body.is_empty() {
                         log::info!(
                             "Received OSC 777 notification: title={:?}, body={}",

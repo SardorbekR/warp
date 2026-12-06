@@ -3392,6 +3392,13 @@ impl ansi::Handler for TerminalModel {
 
         let bytes = input.bytes();
 
+        // Text held back while awaiting the rest of a cut CLI agent notification is finished with
+        // empty input: its bytes were already published when they were read.
+        if bytes.is_empty() {
+            delegate!(self.on_finish_byte_processing(input));
+            return;
+        }
+
         // Send a copy of the bytes to subscribers.
         self.event_proxy.send_pty_read_event(bytes);
 

@@ -32,6 +32,8 @@ struct MockHandler {
     completion_results: Vec<ShellCompletion>,
     completion_description_updates: Vec<String>,
     replacement_spans: Vec<(usize, usize)>,
+    printed: String,
+    bells: usize,
 }
 
 impl Handler for MockHandler {
@@ -77,7 +79,9 @@ impl Handler for MockHandler {
 
     fn set_cursor_shape(&mut self, _shape: super::CursorShape) {}
 
-    fn input(&mut self, _c: char) {}
+    fn input(&mut self, c: char) {
+        self.printed.push(c);
+    }
 
     fn goto(&mut self, _: VisibleRow, _: usize) {}
 
@@ -111,7 +115,9 @@ impl Handler for MockHandler {
         ScrollDelta::zero()
     }
 
-    fn bell(&mut self) {}
+    fn bell(&mut self) {
+        self.bells += 1;
+    }
 
     fn substitute(&mut self) {}
 
@@ -310,6 +316,8 @@ impl Default for MockHandler {
             completion_results: Vec::new(),
             completion_description_updates: Vec::new(),
             replacement_spans: Vec::new(),
+            printed: String::new(),
+            bells: 0,
         }
     }
 }
@@ -1615,4 +1623,143 @@ fn osc_completions_replacement_span_forwards_out_of_range_pair() {
     let (_, handler) = parse_bytes(payload.as_bytes());
 
     assert_eq!(handler.replacement_spans, vec![(usize::MAX, 1)]);
+}
+
+const CLI_AGENT_OSC_START: &[u8] = b"\x1b]777;notify;warp://cli-agent;";
+const FRAME_TEXT: &str = "Thinking";
+
+fn cli_agent_osc(body: &str) -> Vec<u8> {
+    [CLI_AGENT_OSC_START, body.as_bytes(), b"\x07"].concat()
+}
+
+fn claude_notification(event_fields: &str, session_id: &str, cwd: &str) -> String {
+    let project = cwd.rsplit('/').next().unwrap();
+    format!(
+        r#"{{"v":1,"agent":"claude",{event_fields},"session_id":"{session_id}","cwd":"{cwd}","project":"{project}"}}"#
+    )
+}
+
+/// A notification cut at `cut` by a synchronized output frame, followed by its rest and the BEL
+/// that ended it.
+fn cut_notification(body: &str, cut: usize, frame_osc: &[u8]) -> Vec<u8> {
+    let (head, tail) = body.as_bytes().split_at(cut);
+    [
+        CLI_AGENT_OSC_START,
+        head,
+        b"\x1b[?2026h",
+        frame_osc,
+        FRAME_TEXT.as_bytes(),
+        b"\x1b[1;1H\x1b[?2026l",
+        tail,
+        b"\x07",
+    ]
+    .concat()
+}
+
+fn parse_with(mut processor: Processor, bytes: &[u8]) -> MockHandler {
+    let mut handler = MockHandler::default();
+    processor.parse_bytes(&mut handler, bytes, &mut io::sink());
+    handler
+}
+
+#[test]
+fn cut_cli_agent_notification_is_rejoined_instead_of_printed() {
+    let session_id = "0396db27-25b6-4f35-9657-fdea0abef86b";
+    for cwd in [
+        "/Users/dev/Projects/Lucid Notes",
+        "/Users/dev/Projects/Café Notes",
+    ] {
+        let earlier = claude_notification(
+            r#""event":"tool_complete","tool_name":"Write""#,
+            session_id,
+            cwd,
+        );
+        let cut_one = claude_notification(
+            r#""event":"tool_complete","tool_name":"Bash""#,
+            session_id,
+            cwd,
+        );
+        // Inside the session id (the reported case), and between the two bytes of "é".
+        let cut = match cut_one.find('é') {
+            Some(index) => index + 1,
+            None => cut_one.find(session_id).unwrap() + 12,
+        };
+        let bytes = [
+            cli_agent_osc(&earlier),
+            cut_notification(&cut_one, cut, b""),
+        ]
+        .concat();
+
+        let handler = parse_with(Processor::with_split_notification_recovery(), &bytes);
+        let bodies: Vec<_> = handler
+            .pluggable_notifications
+            .iter()
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(bodies, [&earlier, &cut_one], "cwd {cwd}");
+        assert_eq!(handler.printed, FRAME_TEXT, "cwd {cwd}");
+        assert_eq!(handler.bells, 0, "cwd {cwd}");
+
+        // Processors that do not recover still print the rest as before.
+        let handler = parse_with(Processor::new(), &bytes);
+        assert!(handler.printed.starts_with(FRAME_TEXT), "cwd {cwd}");
+        assert!(handler.printed.len() > FRAME_TEXT.len(), "cwd {cwd}");
+        assert_eq!(handler.bells, 1, "cwd {cwd}");
+    }
+}
+
+#[test]
+fn newer_notification_retires_a_cut_one_awaiting_its_rest() {
+    let (session_id, cwd) = ("s1", "/Users/dev/Projects/app");
+    let earlier = claude_notification(
+        r#""event":"tool_complete","tool_name":"Bash""#,
+        session_id,
+        cwd,
+    );
+    let stop = claude_notification(r#""event":"stop""#, session_id, cwd);
+    // Over the recovery size cap, which must not keep the older cut notification alive.
+    let query = "x".repeat(9 * 1024);
+    let prompt = claude_notification(
+        &format!(r#""event":"prompt_submit","query":"{query}""#),
+        session_id,
+        cwd,
+    );
+    let bytes = [
+        cli_agent_osc(&earlier),
+        cut_notification(&stop, stop.len() - 1, &cli_agent_osc(&prompt)),
+    ]
+    .concat();
+
+    let handler = parse_with(Processor::with_split_notification_recovery(), &bytes);
+    let bodies: Vec<_> = handler
+        .pluggable_notifications
+        .iter()
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(bodies, [&earlier, &prompt]);
+    assert_eq!(handler.printed, format!("{FRAME_TEXT}}}"));
+    assert_eq!(handler.bells, 1);
+}
+
+#[test]
+fn cut_inside_an_unconfirmed_session_id_is_not_rejoined() {
+    let cwd = "/Users/dev/Projects/app";
+    let earlier = claude_notification(r#""event":"tool_complete","tool_name":"Bash""#, "s1", cwd);
+    let other = claude_notification(
+        r#""event":"tool_complete","tool_name":"Bash""#,
+        "s2-other",
+        cwd,
+    );
+    let cut = other.find("s2-other").unwrap() + 3;
+    let bytes = [cli_agent_osc(&earlier), cut_notification(&other, cut, b"")].concat();
+
+    let handler = parse_with(Processor::with_split_notification_recovery(), &bytes);
+    let bodies: Vec<_> = handler
+        .pluggable_notifications
+        .iter()
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(bodies, [&earlier]);
+    assert_eq!(handler.printed, format!("{FRAME_TEXT}{}", &other[cut..]));
+    assert_eq!(handler.bells, 1);
 }

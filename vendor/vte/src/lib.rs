@@ -113,6 +113,18 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         Default::default()
     }
 
+    /// Whether the parser is between sequences, where a printable byte is printed.
+    #[inline]
+    pub fn is_ground(&self) -> bool {
+        matches!(self.state, State::Ground)
+    }
+
+    /// Whether the parser is inside an OSC string that has not been terminated yet.
+    #[inline]
+    pub fn is_in_osc_string(&self) -> bool {
+        matches!(self.state, State::OscString)
+    }
+
     #[inline]
     fn params(&self) -> &Params {
         &self.params

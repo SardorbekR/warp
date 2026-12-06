@@ -75,7 +75,7 @@ impl Default for State {
     fn default() -> State {
         State {
             write_list: VecDeque::new(),
-            parser: ansi::Processor::new(),
+            parser: ansi::Processor::with_split_notification_recovery(),
             writing: None,
         }
     }
@@ -376,17 +376,29 @@ where
                     events.clear();
 
                     // Wait for events, but only up to the remaining timeout for the synchronous output
-                    // update (if any).
+                    // update or for held-back text (if any).
                     let sync_state_timeout = state.parser.sync_output_remaining_timeout();
-                    if let Err(err) = self.poll.poll(&mut events, sync_state_timeout) {
+                    let timeout = match (
+                        sync_state_timeout,
+                        state.parser.held_text_remaining_timeout(),
+                    ) {
+                        (Some(sync), Some(held)) => Some(sync.min(held)),
+                        (sync, held) => sync.or(held),
+                    };
+                    if let Err(err) = self.poll.poll(&mut events, timeout) {
                         match err.kind() {
                             ErrorKind::Interrupted => continue,
                             _ => panic!("EventLoop polling error: {err:?}"),
                         }
                     }
 
-                    // If there were no events but `poll` returned, that means we hit the timeout.
-                    if events.is_empty() {
+                    // If there were no events but `poll` returned, that means we hit a timeout.
+                    if events.is_empty()
+                        && state
+                            .parser
+                            .sync_output_remaining_timeout()
+                            .is_some_and(|remaining| remaining.is_zero())
+                    {
                         let mut terminal_response_sequences = Vec::new();
                         state.parser.finish_sync_output(
                             &mut *self.terminal.lock(),
@@ -397,6 +409,24 @@ where
                                 .write_list
                                 .push_back(Cow::Owned(terminal_response_sequences));
                         }
+                    }
+
+                    if state
+                        .parser
+                        .held_text_remaining_timeout()
+                        .is_some_and(|remaining| remaining.is_zero())
+                    {
+                        let mut terminal_response_sequences = Vec::new();
+                        state.parser.release_held_text(
+                            &mut *self.terminal.lock(),
+                            &mut terminal_response_sequences,
+                        );
+                        if !terminal_response_sequences.is_empty() {
+                            state
+                                .write_list
+                                .push_back(Cow::Owned(terminal_response_sequences));
+                        }
+                        self.event_listener.send_wakeup_event();
                     }
 
                     for event in events.iter() {
@@ -412,11 +442,14 @@ where
                                         child_exited: exited,
                                     } => {
                                         if exited {
-                                            self.terminal.lock().exit(
-                                                ExitReason::ShellProcessExited {
-                                                    status: ObservedExitStatus::Unavailable,
-                                                },
-                                            );
+                                            let mut terminal = self.terminal.lock();
+                                            state
+                                                .parser
+                                                .release_held_text(&mut *terminal, &mut io::sink());
+                                            terminal.exit(ExitReason::ShellProcessExited {
+                                                status: ObservedExitStatus::Unavailable,
+                                            });
+                                            drop(terminal);
                                             child_exited = true;
                                             self.event_listener.send_wakeup_event();
                                         }
@@ -429,9 +462,12 @@ where
                                 if let Some(local_tty::ChildEvent::Exited(status)) =
                                     self.pty.next_child_event()
                                 {
-                                    self.terminal
-                                        .lock()
-                                        .exit(ExitReason::ShellProcessExited { status });
+                                    let mut terminal = self.terminal.lock();
+                                    state
+                                        .parser
+                                        .release_held_text(&mut *terminal, &mut io::sink());
+                                    terminal.exit(ExitReason::ShellProcessExited { status });
+                                    drop(terminal);
                                     child_exited = true;
                                     self.event_listener.send_wakeup_event();
                                     break 'event_loop;
@@ -505,8 +541,18 @@ where
                         log::warn!("Failed to kill PTY process: {err:#}");
                     }
                 }
-                if !child_exited && !replacing_shell {
-                    self.terminal.lock().exit(ExitReason::PtyDisconnected);
+                if !child_exited {
+                    let mut terminal = self.terminal.lock();
+                    let drew_held_text = state
+                        .parser
+                        .release_held_text(&mut *terminal, &mut io::sink());
+                    if !replacing_shell {
+                        terminal.exit(ExitReason::PtyDisconnected);
+                    }
+                    drop(terminal);
+                    if drew_held_text {
+                        self.event_listener.send_wakeup_event();
+                    }
                 }
                 self.rx
             })
