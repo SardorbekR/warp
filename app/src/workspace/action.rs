@@ -42,6 +42,7 @@ use crate::tab::{NewSessionMenuItem, SelectedTabColor};
 use crate::tab_configs::TabConfig;
 use crate::terminal::available_shells::AvailableShell;
 use crate::terminal::view::inline_banner::ZeroStatePromptSuggestionType;
+use crate::terminal::view::use_agent_footer::SessionHeaderAgentControl;
 use crate::themes::theme::AnsiColorIdentifier;
 use crate::themes::theme_chooser::ThemeChooserMode;
 use crate::workflows::{WorkflowSelectionSource, WorkflowSource, WorkflowType};
@@ -429,6 +430,9 @@ pub enum WorkspaceAction {
         terminal_view_id: EntityId,
         action: crate::tab::InterruptedSessionAction,
     },
+    /// Fork: runs a coding agent toolbar control from the session header, for the terminal the
+    /// header describes.
+    SessionHeaderAgentControl(SessionHeaderAgentControl),
     /// Closes the focused panel. This happens as an explicit action from the user.
     ClosePanel,
     CopyTextToClipboard(String),
@@ -1145,6 +1149,7 @@ impl WorkspaceAction {
             | MarkTerminalViewRead { .. }
             | ToggleFocusedTerminalViewUnread
             | InterruptedCLIAgentSession { .. }
+            | SessionHeaderAgentControl(_)
             | ToggleWelcomeTips
             | CopyTextToClipboard(_)
             | CopyCurrentPath

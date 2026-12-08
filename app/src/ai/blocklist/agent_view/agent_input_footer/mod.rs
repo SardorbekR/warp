@@ -146,6 +146,12 @@ const USAGE_BUTTON_SAVE_POSITION_ID: &str = "agent_input_footer::usage_button";
 #[cfg(not(target_family = "wasm"))]
 const PLUGIN_CHIP_DEBOUNCE: Duration = Duration::from_secs(3);
 
+// The plugin chip's labels, shared by the toolbar's buttons and the fork's session header.
+const INSTALL_PLUGIN_LABEL: &str = "Enable notifications";
+const PLUGIN_INSTALL_INSTRUCTIONS_LABEL: &str = "Notifications setup instructions";
+const UPDATE_PLUGIN_LABEL: &str = "Update Warp plugin";
+const PLUGIN_UPDATE_INSTRUCTIONS_LABEL: &str = "Plugin update instructions";
+
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PluginChipKind {
@@ -515,7 +521,7 @@ impl AgentInputFooter {
         });
 
         let install_plugin_button = ctx.add_typed_action_view(|_ctx| {
-            ActionButton::new("Enable notifications", InstallPluginButtonTheme)
+            ActionButton::new(INSTALL_PLUGIN_LABEL, InstallPluginButtonTheme)
                 .with_icon(Icon::Download)
                 .with_tooltip(
                     "Install the Warp plugin to enable rich agent notifications within Warp",
@@ -529,7 +535,7 @@ impl AgentInputFooter {
         });
 
         let plugin_instructions_button = ctx.add_typed_action_view(|_ctx| {
-            ActionButton::new("Notifications setup instructions", InstallPluginButtonTheme)
+            ActionButton::new(PLUGIN_INSTALL_INSTRUCTIONS_LABEL, InstallPluginButtonTheme)
                 .with_icon(Icon::Info)
                 .with_tooltip("View instructions to install the Warp plugin")
                 .with_size(cli_button_size)
@@ -543,7 +549,7 @@ impl AgentInputFooter {
         });
 
         let update_plugin_button = ctx.add_typed_action_view(|_ctx| {
-            ActionButton::new("Update Warp plugin", InstallPluginButtonTheme)
+            ActionButton::new(UPDATE_PLUGIN_LABEL, InstallPluginButtonTheme)
                 .with_icon(Icon::Download)
                 .with_tooltip("A new version of the Warp plugin is available")
                 .with_size(cli_button_size)
@@ -555,7 +561,7 @@ impl AgentInputFooter {
         });
 
         let update_instructions_button = ctx.add_typed_action_view(|_ctx| {
-            ActionButton::new("Plugin update instructions", InstallPluginButtonTheme)
+            ActionButton::new(PLUGIN_UPDATE_INSTRUCTIONS_LABEL, InstallPluginButtonTheme)
                 .with_icon(Icon::Info)
                 .with_tooltip("View instructions to update the Warp plugin")
                 .with_size(cli_button_size)
@@ -1288,6 +1294,35 @@ impl AgentInputFooter {
             // Not installed locally.
             (!install_chip_dismissed).then_some(PluginChipKind::Install)
         }
+    }
+
+    /// Fork: the plugin chip as the session header shows it in place of the toolbar (see
+    /// `workspace::agent_toolbar_placement`): the chip's label and the action its click runs,
+    /// the same as the toolbar's chip.
+    pub(crate) fn session_header_plugin_chip(
+        &self,
+        app: &AppContext,
+    ) -> Option<(&'static str, AgentInputFooterAction)> {
+        let chip = match (
+            self.plugin_chip_kind(app)?,
+            self.should_use_manual_mode(app),
+        ) {
+            (PluginChipKind::Install, false) => {
+                (INSTALL_PLUGIN_LABEL, AgentInputFooterAction::InstallPlugin)
+            }
+            (PluginChipKind::Install, true) => (
+                PLUGIN_INSTALL_INSTRUCTIONS_LABEL,
+                AgentInputFooterAction::OpenPluginInstallInstructionsPane,
+            ),
+            (PluginChipKind::Update, false) => {
+                (UPDATE_PLUGIN_LABEL, AgentInputFooterAction::UpdatePlugin)
+            }
+            (PluginChipKind::Update, true) => (
+                PLUGIN_UPDATE_INSTRUCTIONS_LABEL,
+                AgentInputFooterAction::OpenPluginUpdateInstructionsPane,
+            ),
+        };
+        Some(chip)
     }
 
     /// Whether the chip should open the manual instructions modal instead of auto-operating.

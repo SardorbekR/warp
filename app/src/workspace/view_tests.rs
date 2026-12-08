@@ -6627,6 +6627,54 @@ fn test_tab_group_rename_blur_does_not_commit_unfinished_name() {
     });
 }
 
+/// Fork: the coding agent toolbar sits in the session header exactly while the window has no top
+/// bar, and leaves it as soon as the top bar is back.
+#[test]
+fn test_agent_toolbar_sits_in_the_session_header_only_without_a_top_bar() {
+    use crate::workspace::agent_toolbar_placement::is_in_session_header;
+
+    let _vertical_tabs_guard = FeatureFlag::VerticalTabs.override_enabled(true);
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        app.update(|ctx| {
+            TabSettings::handle(ctx).update(ctx, |settings, ctx| {
+                report_if_error!(settings.use_vertical_tabs.set_value(true, ctx));
+            });
+        });
+
+        let workspace = mock_workspace(&mut app);
+        let window_id = workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(&WorkspaceAction::OpenVerticalTabsPanel, ctx);
+            // Only macOS has windows without a top bar.
+            assert_eq!(workspace.hides_top_bar(ctx), cfg!(target_os = "macos"));
+            assert_eq!(
+                is_in_session_header(ctx.window_id()),
+                workspace.hides_top_bar(ctx)
+            );
+
+            workspace.handle_action(&WorkspaceAction::ToggleVerticalTabsPanel, ctx);
+            assert!(!is_in_session_header(ctx.window_id()));
+
+            workspace.handle_action(&WorkspaceAction::ToggleVerticalTabsPanel, ctx);
+            assert_eq!(
+                is_in_session_header(ctx.window_id()),
+                cfg!(target_os = "macos")
+            );
+            ctx.window_id()
+        });
+
+        app.update(|ctx| {
+            TabSettings::handle(ctx).update(ctx, |settings, ctx| {
+                report_if_error!(settings.vertical_tabs_hide_top_bar.set_value(false, ctx));
+            });
+        });
+        workspace.read(&app, |workspace, ctx| {
+            assert!(!workspace.hides_top_bar(ctx));
+            assert!(!is_in_session_header(window_id));
+        });
+    });
+}
+
 #[test]
 fn test_top_bar_hides_only_while_the_tabs_panel_is_open_on_the_left() {
     let _vertical_tabs_guard = FeatureFlag::VerticalTabs.override_enabled(true);

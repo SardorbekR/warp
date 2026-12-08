@@ -1,5 +1,7 @@
 mod action;
 mod active_session;
+// Fork: where each window's coding agent toolbar sits.
+pub(crate) mod agent_toolbar_placement;
 pub(crate) mod auto_handoff;
 pub mod bonus_grant_notification_model;
 #[cfg(target_os = "macos")]

@@ -8,14 +8,18 @@ use base64::Engine;
 use warpui::clipboard::{ClipboardContent, ImageData};
 
 use crate::ai::agent::ImageContext;
+use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
 use crate::ai::blocklist::agent_view::agent_input_footer::{
-    AgentInputFooter, AgentInputFooterEvent,
+    AgentInputFooter, AgentInputFooterAction, AgentInputFooterEvent,
 };
+use crate::context_chips::ContextChipKind;
 use crate::terminal::cli_agent_sessions::{CLIAgentInputEntrypoint, CLIAgentSessionsModel};
+use crate::terminal::session_settings::{SessionSettings, ToolbarChipSelection};
 use crate::terminal::shared_session::{
     SharedSessionActionSource, SharedSessionScrollbackType, SharedSessionSource,
 };
 use crate::util::image::{MAX_IMAGE_SIZE_BYTES_FOR_CLI_AGENT, MIME_SNIFF_BYTES, infer_mime_type};
+use crate::workspace::agent_toolbar_placement;
 mod warpify_footer;
 
 use std::path::Path;
@@ -546,7 +550,7 @@ impl TerminalView {
                 .removable_blocklist_item_position(&RemovableBlocklistItem::RichContent(footer_id))
                 .is_some()
                 && !model.is_alt_screen_active()
-                && self.should_render_use_agent_footer(&model, ctx);
+                && self.should_render_use_agent_footer_under_agent(&model, ctx);
             if keep_in_place {
                 model.block_list_mut().mark_rich_content_dirty(footer_id);
             }
@@ -560,6 +564,137 @@ impl TerminalView {
         }
     }
 
+    /// Fork: whether this terminal's coding agent toolbar sits in its window's session header
+    /// (see `workspace::agent_toolbar_placement`) instead of under the agent.
+    pub(in crate::terminal) fn is_cli_agent_toolbar_in_session_header(
+        &self,
+        app: &AppContext,
+    ) -> bool {
+        // The footer is this view's child, so it moves with it to another window; its window is
+        // this view's current one.
+        CLIAgentSessionsModel::as_ref(app)
+            .session(self.view_id)
+            .is_some_and(|session| session.agent.supports_cli_agent_footer())
+            && agent_toolbar_placement::is_in_session_header(self.use_agent_footer.window_id(app))
+    }
+
+    /// Fork: [`Self::should_render_use_agent_footer`], for the footer under the agent: a coding
+    /// agent toolbar that sits in the session header is left out there. The warpify footer,
+    /// which takes the toolbar's place while it shows, stays.
+    pub(in crate::terminal) fn should_render_use_agent_footer_under_agent(
+        &self,
+        model: &TerminalModel,
+        app: &AppContext,
+    ) -> bool {
+        self.should_render_use_agent_footer(model, app)
+            && (self.use_agent_footer.as_ref(app).is_warpify_active(app)
+                || !self.is_cli_agent_toolbar_in_session_header(app))
+    }
+
+    /// Fork: puts the coding agent toolbar where its window now wants it, after the window's
+    /// workspace moved it into or out of the session header. A toolbar that stays under the
+    /// agent is kept in place, so the terminal keeps its scroll position.
+    pub(crate) fn refresh_cli_agent_toolbar_placement(&mut self, ctx: &mut ViewContext<Self>) {
+        self.refresh_use_agent_footer_after_settings_change(ctx);
+        ctx.notify();
+    }
+
+    /// Fork: the coding agent toolbar's controls that the window's session header shows for
+    /// this terminal, or `None` when it runs no coding agent with a toolbar. Only the controls
+    /// that the user's toolbar layout has and that the header doesn't already show.
+    pub(crate) fn session_header_agent_controls(
+        &self,
+        app: &AppContext,
+    ) -> Option<SessionHeaderAgentControls> {
+        let sessions = CLIAgentSessionsModel::as_ref(app);
+        let session = sessions.session(self.view_id)?;
+        if !session.agent.supports_cli_agent_footer()
+            || !*AISettings::as_ref(app).should_render_cli_agent_footer
+        {
+            return None;
+        }
+        let shared_status = self.model.lock().shared_session_status().clone();
+
+        let selection = &SessionSettings::as_ref(app).cli_agent_footer_chip_selection;
+        let mut layout_controls = Vec::new();
+        let mut shows_git_branch = false;
+        for item in selection
+            .left_items()
+            .iter()
+            .chain(selection.right_items().iter())
+        {
+            if !item.available_in().is_available_for_cli()
+                || !item.available_to_session_viewer(&shared_status, false)
+            {
+                continue;
+            }
+            match item {
+                AgentToolbarItemKind::RichInput if FeatureFlag::CLIAgentRichInput.is_enabled() => {
+                    layout_controls.push(SessionHeaderAgentControl::ToggleRichInput);
+                }
+                AgentToolbarItemKind::FileExplorer if item.is_available(app) => {
+                    layout_controls.push(SessionHeaderAgentControl::ToggleFileExplorer);
+                }
+                AgentToolbarItemKind::FileAttach => {
+                    layout_controls.push(SessionHeaderAgentControl::AttachFile);
+                }
+                AgentToolbarItemKind::ContextChip(ContextChipKind::ShellGitBranch) => {
+                    shows_git_branch = true;
+                }
+                _ => {}
+            }
+        }
+        let buttons = SessionHeaderAgentControl::HEADER_BUTTON_ORDER
+            .into_iter()
+            .filter(|control| layout_controls.contains(control))
+            .collect();
+
+        let plugin_chip_label = self
+            .input
+            .as_ref(app)
+            .agent_input_footer()
+            .as_ref(app)
+            .session_header_plugin_chip(app)
+            .map(|(label, _)| label);
+        Some(SessionHeaderAgentControls {
+            buttons,
+            git_branch: shows_git_branch
+                .then(|| self.current_git_branch(app))
+                .flatten(),
+            plugin_chip_label,
+            is_rich_input_open: sessions.is_input_open(self.view_id),
+        })
+    }
+
+    /// Fork: runs a coding agent toolbar control that the session header shows for this
+    /// terminal, exactly as the toolbar's own control would.
+    pub(crate) fn run_session_header_agent_control(
+        &mut self,
+        control: SessionHeaderAgentControl,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let footer = self.input.as_ref(ctx).agent_input_footer().clone();
+        let action = match control {
+            SessionHeaderAgentControl::ToggleRichInput => {
+                Some(AgentInputFooterAction::ToggleRichInput)
+            }
+            SessionHeaderAgentControl::ToggleFileExplorer => {
+                Some(AgentInputFooterAction::ToggleFileExplorer)
+            }
+            SessionHeaderAgentControl::AttachFile => Some(AgentInputFooterAction::SelectFile),
+            SessionHeaderAgentControl::PluginChip => footer
+                .as_ref(ctx)
+                .session_header_plugin_chip(ctx)
+                .map(|(_, action)| action),
+            SessionHeaderAgentControl::DismissPluginChip => {
+                Some(AgentInputFooterAction::DismissPluginChip)
+            }
+        };
+        if let Some(action) = action {
+            footer.update(ctx, |footer, ctx| footer.handle_action(&action, ctx));
+        }
+    }
+
     pub(super) fn maybe_show_use_agent_footer_in_blocklist(&mut self, ctx: &mut ViewContext<Self>) {
         // This is a bit of a hack- but it ensures we never show more than one footer in the
         // blocklist.
@@ -567,7 +702,7 @@ impl TerminalView {
         let (should_render_footer, is_alt_screen_active) = {
             let model = self.model.lock();
             (
-                self.should_render_use_agent_footer(&model, ctx),
+                self.should_render_use_agent_footer_under_agent(&model, ctx),
                 model.is_alt_screen_active(),
             )
         };
@@ -1388,6 +1523,40 @@ impl UseAgentToolbar {
     pub fn has_cli_agent(&self, app: &AppContext) -> bool {
         self.cli_agent(app).is_some()
     }
+}
+
+/// Fork: a coding agent toolbar control that the session header of a window without a top bar
+/// shows for the focused terminal (see `workspace::agent_toolbar_placement`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionHeaderAgentControl {
+    ToggleRichInput,
+    ToggleFileExplorer,
+    AttachFile,
+    /// The plugin chip: install or update the agent's Warp plugin, or show how to.
+    PluginChip,
+    DismissPluginChip,
+}
+
+impl SessionHeaderAgentControl {
+    /// The header's icon buttons, in the order it shows them: the most used first, whatever the
+    /// toolbar's layout.
+    const HEADER_BUTTON_ORDER: [Self; 3] = [
+        Self::ToggleRichInput,
+        Self::ToggleFileExplorer,
+        Self::AttachFile,
+    ];
+}
+
+/// Fork: what the session header shows of a terminal's coding agent toolbar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionHeaderAgentControls {
+    /// Icon buttons, in the order the header shows them.
+    pub buttons: Vec<SessionHeaderAgentControl>,
+    /// The shell's git branch, when the toolbar's layout has the branch chip.
+    pub git_branch: Option<String>,
+    /// The plugin chip's label, while the toolbar would show the chip.
+    pub plugin_chip_label: Option<&'static str>,
+    pub is_rich_input_open: bool,
 }
 
 /// Events emitted by UseAgentToolbar.

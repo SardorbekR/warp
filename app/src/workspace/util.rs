@@ -45,6 +45,12 @@ pub(super) struct WorkspaceMouseStates {
     pub(super) tools_panel_icon: MouseStateHandle,
     pub(super) title_bar_search_bar: MouseStateHandle,
     pub(super) team_switcher_pill: MouseStateHandle,
+    /// Fork: the coding agent toolbar's controls in the session header.
+    pub(super) session_header_rich_input: MouseStateHandle,
+    pub(super) session_header_file_explorer: MouseStateHandle,
+    pub(super) session_header_attach_file: MouseStateHandle,
+    pub(super) session_header_plugin_chip: MouseStateHandle,
+    pub(super) session_header_plugin_chip_dismiss: MouseStateHandle,
     #[cfg(target_family = "wasm")]
     pub(super) warp_logo: MouseStateHandle,
 }

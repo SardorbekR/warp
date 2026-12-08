@@ -26,10 +26,13 @@ use crate::terminal::cli_agent_sessions::{
     CLIAgentSessionsModel,
 };
 use crate::terminal::model::ansi::{BootstrappedValue, Handler as _, InitShellValue};
+use crate::terminal::session_settings::CLIAgentToolbarChipSelection;
 use crate::terminal::shared_session::SharedSessionSource;
 use crate::terminal::{CLIAgent, Event};
 use crate::test_util::add_window_with_terminal;
-use crate::test_util::terminal::initialize_app_for_terminal_view;
+use crate::test_util::terminal::{
+    add_window_with_id_and_terminal, initialize_app_for_terminal_view,
+};
 
 struct PendingAIBlockModel {
     conversation_id: AIConversationId,
@@ -643,6 +646,171 @@ fn cli_agent_footer_follows_toolbar_setting() {
                     is_use_agent_footer_in_blocklist(view),
                     show_toolbar,
                     "footer visibility should follow the toolbar setting",
+                );
+            });
+        }
+    })
+}
+
+/// Fork: a window whose session header holds the coding agent toolbar leaves the toolbar out of
+/// the blocklist, and puts it back once the toolbar returns under the agent.
+#[test]
+fn cli_agent_footer_moves_to_the_session_header_and_back() {
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+
+        let (window_id, terminal) = add_window_with_id_and_terminal(&mut app, None);
+        terminal.update(&mut app, |view, ctx| {
+            simulate_user_started_long_running_command(view);
+            start_claude_session(view, ctx);
+            view.maybe_show_use_agent_footer_in_blocklist(ctx);
+            assert!(is_use_agent_footer_in_blocklist(view));
+        });
+
+        for in_session_header in [true, false] {
+            agent_toolbar_placement::set_in_session_header(window_id, in_session_header);
+            terminal.update(&mut app, |view, ctx| {
+                view.refresh_cli_agent_toolbar_placement(ctx);
+            });
+            terminal.read(&app, |view, ctx| {
+                assert_eq!(
+                    is_use_agent_footer_in_blocklist(view),
+                    !in_session_header,
+                    "the toolbar should be under the agent only while it isn't in the header",
+                );
+                let model = view.model.lock();
+                assert!(view.should_render_use_agent_footer(&model, ctx));
+                assert_eq!(
+                    view.should_render_use_agent_footer_under_agent(&model, ctx),
+                    !in_session_header,
+                );
+            });
+        }
+    })
+}
+
+/// Fork: only the terminals of a window whose session header holds the toolbar leave it out.
+#[test]
+fn cli_agent_footer_stays_under_the_agent_in_other_windows() {
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+
+        let terminal = add_window_with_terminal(&mut app, None);
+        let (other_window_id, _) = add_window_with_id_and_terminal(&mut app, None);
+        terminal.update(&mut app, |view, ctx| {
+            simulate_user_started_long_running_command(view);
+            start_claude_session(view, ctx);
+            view.maybe_show_use_agent_footer_in_blocklist(ctx);
+        });
+
+        agent_toolbar_placement::set_in_session_header(other_window_id, true);
+        terminal.update(&mut app, |view, ctx| {
+            view.refresh_cli_agent_toolbar_placement(ctx);
+        });
+
+        terminal.read(&app, |view, _| {
+            assert!(is_use_agent_footer_in_blocklist(view));
+        });
+    })
+}
+
+/// Fork: the session header shows the toolbar's Rich Input, file explorer and attach buttons
+/// that the toolbar's layout has, in the header's own order, and nothing for a terminal without a
+/// coding agent or with the toolbar turned off.
+#[test]
+fn session_header_agent_controls_follow_the_toolbar() {
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+        let _rich_input = FeatureFlag::CLIAgentRichInput.override_enabled(true);
+
+        let terminal = add_window_with_terminal(&mut app, None);
+        terminal.read(&app, |view, ctx| {
+            assert_eq!(view.session_header_agent_controls(ctx), None);
+        });
+
+        terminal.update(&mut app, |view, ctx| start_claude_session(view, ctx));
+        SessionSettings::handle(&app).update(&mut app, |settings, ctx| {
+            let _ = settings.cli_agent_footer_chip_selection.set_value(
+                CLIAgentToolbarChipSelection::Custom {
+                    left: vec![
+                        AgentToolbarItemKind::FileAttach,
+                        AgentToolbarItemKind::ContextChip(ContextChipKind::GitDiffStats),
+                        AgentToolbarItemKind::FileExplorer,
+                        AgentToolbarItemKind::RichInput,
+                    ],
+                    right: vec![AgentToolbarItemKind::Settings],
+                },
+                ctx,
+            );
+        });
+        terminal.read(&app, |view, ctx| {
+            let controls = view
+                .session_header_agent_controls(ctx)
+                .expect("a Claude session should have toolbar controls");
+            let mut expected = vec![SessionHeaderAgentControl::ToggleRichInput];
+            if AgentToolbarItemKind::FileExplorer.is_available(ctx) {
+                expected.push(SessionHeaderAgentControl::ToggleFileExplorer);
+            }
+            expected.push(SessionHeaderAgentControl::AttachFile);
+            assert_eq!(controls.buttons, expected);
+            assert_eq!(controls.git_branch, None);
+            assert!(!controls.is_rich_input_open);
+        });
+
+        SessionSettings::handle(&app).update(&mut app, |settings, ctx| {
+            let _ = settings.cli_agent_footer_chip_selection.set_value(
+                CLIAgentToolbarChipSelection::Custom {
+                    left: vec![AgentToolbarItemKind::RichInput],
+                    right: vec![],
+                },
+                ctx,
+            );
+        });
+        terminal.read(&app, |view, ctx| {
+            let controls = view
+                .session_header_agent_controls(ctx)
+                .expect("a Claude session should have toolbar controls");
+            assert_eq!(
+                controls.buttons,
+                vec![SessionHeaderAgentControl::ToggleRichInput],
+                "buttons the layout leaves out should stay out of the header",
+            );
+        });
+
+        AISettings::handle(&app).update(&mut app, |settings, ctx| {
+            let _ = settings
+                .should_render_cli_agent_footer
+                .set_value(false, ctx);
+        });
+        terminal.read(&app, |view, ctx| {
+            assert_eq!(view.session_header_agent_controls(ctx), None);
+        });
+    })
+}
+
+/// Fork: the session header's Rich Input button opens and closes Rich Input like the toolbar's.
+#[test]
+fn session_header_rich_input_button_toggles_rich_input() {
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+        let _rich_input = FeatureFlag::CLIAgentRichInput.override_enabled(true);
+
+        let terminal = add_window_with_terminal(&mut app, None);
+        terminal.update(&mut app, |view, ctx| start_claude_session(view, ctx));
+
+        for expect_open in [true, false] {
+            terminal.update(&mut app, |view, ctx| {
+                view.run_session_header_agent_control(
+                    SessionHeaderAgentControl::ToggleRichInput,
+                    ctx,
+                );
+            });
+            terminal.read(&app, |view, ctx| {
+                assert_eq!(view.has_active_cli_agent_input_session(ctx), expect_open);
+                assert_eq!(
+                    view.session_header_agent_controls(ctx)
+                        .map(|controls| controls.is_rich_input_open),
+                    Some(expect_open),
                 );
             });
         }

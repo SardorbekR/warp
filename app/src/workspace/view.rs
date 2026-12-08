@@ -3413,7 +3413,9 @@ impl Workspace {
             AISettingsChangedEvent::IsActiveAIEnabled { .. }
             | AISettingsChangedEvent::ThinkingDisplayMode { .. }
             | AISettingsChangedEvent::PromptSubmissionMode { .. }
-            | AISettingsChangedEvent::AutoApproveBypassesCommandDenylist { .. } => {
+            | AISettingsChangedEvent::AutoApproveBypassesCommandDenylist { .. }
+            // Fork: the session header shows the coding agent toolbar's controls.
+            | AISettingsChangedEvent::ShouldRenderCLIAgentToolbar { .. } => {
                 ctx.notify();
             }
             AISettingsChangedEvent::ShowAgentNotifications { .. } => {
@@ -3836,6 +3838,13 @@ impl Workspace {
             // Fork: prompts and answers move their tab up in last-prompt order.
             self.note_cli_agent_event_for_last_prompt_order(event, ctx);
             ctx.notify();
+        } else if matches!(
+            event,
+            CLIAgentSessionsModelEvent::InputSessionChanged { .. }
+        ) && self.workspace_contains_terminal_view(event.terminal_view_id(), ctx)
+        {
+            // Fork: the session header's Rich Input button shows whether it is open.
+            ctx.notify();
         }
     }
 
@@ -3859,6 +3868,11 @@ impl Workspace {
         // When Notifications settings change, request system notification permissions if needed.
         if let SessionSettingsChangedEvent::Notifications { .. } = event {
             self.request_notification_permissions_if_needed(ctx);
+        }
+
+        // Fork: the session header shows the coding agent toolbar's controls in its layout.
+        if let SessionSettingsChangedEvent::CLIAgentToolbarChipSelectionSetting { .. } = event {
+            ctx.notify();
         }
     }
 
@@ -3986,6 +4000,9 @@ impl Workspace {
                 ctx.notify();
             }
         }
+        // Fork: tab settings decide whether the window has a top bar (e.g. hide top bar, the
+        // tabs panel's place).
+        self.sync_agent_toolbar_placement(ctx);
     }
 
     /// Opens a launch config window into the workspace.
@@ -14784,11 +14801,15 @@ impl Workspace {
         if let Some(platform_window) = ctx.windows().platform_window(ctx.window_id()) {
             platform_window.as_ref().set_window_buttons(show);
         }
+        // Fork: whatever may have changed the window buttons may have changed the top bar too.
+        self.sync_agent_toolbar_placement(ctx);
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn sync_window_button_visibility(&self, _: &mut ViewContext<Self>) {
+    pub fn sync_window_button_visibility(&self, ctx: &mut ViewContext<Self>) {
         // Only macOS uses native window buttons.
+        // Fork: whatever may have changed the window buttons may have changed the top bar too.
+        self.sync_agent_toolbar_placement(ctx);
     }
 
     /// Updates the titlebar height to match the scaled tab bar height.
@@ -25484,6 +25505,9 @@ impl TypedActionView for Workspace {
                 action,
             } => {
                 self.handle_interrupted_cli_agent_session_action(*terminal_view_id, *action, ctx);
+            }
+            SessionHeaderAgentControl(control) => {
+                self.run_session_header_agent_control(*control, ctx);
             }
             SetVerticalTabsViewMode(mode) => {
                 let mode = *mode;

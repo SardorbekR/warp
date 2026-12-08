@@ -29239,9 +29239,11 @@ impl View for TerminalView {
                     // Warp's own TUI (`warp_tui`) — it's already an agent surface,
                     // so the outer footer would just stack on top of it. Other
                     // full-screen TUIs (vim, htop, …) still get the footer.
+                    // Fork: a coding agent toolbar that sits in the session header is left
+                    // out here, giving its row back to the agent.
                     if model.is_alt_screen_active()
                         && !self.is_running_warp_tui(&model, app)
-                        && self.should_render_use_agent_footer(&model, app)
+                        && self.should_render_use_agent_footer_under_agent(&model, app)
                     {
                         column.add_child(ChildView::new(&self.use_agent_footer).finish());
                     }
