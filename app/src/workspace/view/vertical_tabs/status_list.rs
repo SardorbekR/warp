@@ -23,7 +23,8 @@ use pathfinder_geometry::rect::RectF;
 use pathfinder_geometry::vector::{Vector2F, vec2f};
 use settings::Setting as _;
 use warp_core::ui::Icon as WarpIcon;
-use warp_core::ui::color::coloru_with_opacity;
+use warp_core::ui::color::blend::Blend;
+use warp_core::ui::color::{OPAQUE, Opacity, coloru_with_opacity};
 use warp_core::ui::theme::color::internal_colors;
 use warp_core::ui::theme::{ColorScheme, Fill as WarpThemeFill, WarpTheme};
 use warpui::elements::{
@@ -52,9 +53,9 @@ use super::status_order::{
 use super::{
     PaneProps, PaneRowBadgeMouseStates, PaneRowState, StatusRowClick, TerminalPrimaryLineData,
     TerminalPrimaryLineFont, TypedPane, VerticalTabsPanelState, agent_tab_text_preference,
-    any_workspace_pane_being_dragged, pane_matches_query, pane_row_background,
-    preferred_agent_tab_titles, render_inline_tab_rename_editor, render_pane_row_element,
-    render_synced_inputs_indicator, resolve_icon_with_status_variant,
+    any_workspace_pane_being_dragged, compute_tab_group_color_mode, pane_matches_query,
+    pane_row_background, preferred_agent_tab_titles, render_inline_tab_rename_editor,
+    render_pane_row_element, render_synced_inputs_indicator, resolve_icon_with_status_variant,
     resolved_terminal_working_directory, row_shows_synced_inputs_indicator, terminal_agent_text,
     terminal_primary_line_data, terminal_title_fallback_font,
 };
@@ -133,6 +134,10 @@ const ERROR_ICON_SIZE: f32 = 12.;
 const LIST_HORIZONTAL_PADDING: f32 = 10.;
 /// Every status row is fully rounded (hover, selection and resting alike).
 pub(super) const STATUS_ROW_CORNER_RADIUS: f32 = 8.;
+const STATUS_ROW_COLOR_OPACITY: Opacity = 13;
+const STATUS_ROW_HIGHLIGHTED_COLOR_OPACITY: Opacity = 20;
+const STATUS_ROW_SELECTED_COLOR_OPACITY: Opacity = 24;
+const STATUS_ROW_SELECTED_BORDER_OPACITY: Opacity = 36;
 
 const RUNNING_GLYPH_PATH: &str = "bundled/svg/fork-status-running.svg";
 const NEEDS_YOU_GLYPH_PATH: &str = "bundled/svg/fork-status-needs-you.svg";
@@ -920,6 +925,7 @@ fn collect_status_rows<'a>(
     app: &'a AppContext,
 ) -> Vec<StatusRow<'a>> {
     let appearance = Appearance::as_ref(app);
+    let theme = appearance.theme();
     let notifications = AgentNotificationsModel::as_ref(app);
     let cli_sessions = CLIAgentSessionsModel::as_ref(app);
     let now_unix_ms = chrono::Utc::now().timestamp_millis();
@@ -938,8 +944,15 @@ fn collect_status_rows<'a>(
                 .is_agent_management_view_open;
         let is_in_multi_tab_selection = workspace.is_tab_in_multi_tab_selection(tab_index);
         let title_override = tab_title_override(pane_group, visible_pane_ids.len(), app);
+        let color_mode =
+            compute_tab_group_color_mode(tab, pane_group, &visible_pane_ids, theme, app);
+        let per_pane_colors = color_mode.into_per_pane_colors(&visible_pane_ids);
 
         for (pane_index, &pane_id) in visible_pane_ids.iter().enumerate() {
+            let pane_color = per_pane_colors
+                .as_ref()
+                .and_then(|map| map.get(&pane_id).copied())
+                .flatten();
             let locator = PaneViewLocator {
                 pane_group_id,
                 pane_id,
@@ -966,7 +979,7 @@ fn collect_status_rows<'a>(
                 PaneRowState {
                     mouse_state,
                     title_mouse_state: None,
-                    pane_color: None,
+                    pane_color,
                     badge_mouse_states: PaneRowBadgeMouseStates::default(),
                 },
                 state.detail_hover_state(workspace.window_id),
@@ -1260,8 +1273,7 @@ impl StatusPalette {
     }
 }
 
-/// How a status row's shell looks: the selected row is a raised card, other
-/// rows only show a hover or multi-selection fill.
+/// The shell styling for a status row, including any tab tint.
 pub(super) struct StatusRowLook {
     pub(super) background: Option<WarpThemeFill>,
     pub(super) border: Option<WarpThemeFill>,
@@ -1269,6 +1281,7 @@ pub(super) struct StatusRowLook {
 }
 
 pub(super) fn status_row_look(
+    pane_color: Option<WarpThemeFill>,
     is_selected: bool,
     is_in_multi_selection: bool,
     is_hovered: bool,
@@ -1276,8 +1289,16 @@ pub(super) fn status_row_look(
     theme: &WarpTheme,
 ) -> StatusRowLook {
     if !is_selected {
-        return StatusRowLook {
-            background: pane_row_background(
+        let background = match pane_color {
+            Some(color) => {
+                let opacity = if is_in_multi_selection || is_hovered || is_being_dragged {
+                    STATUS_ROW_HIGHLIGHTED_COLOR_OPACITY
+                } else {
+                    STATUS_ROW_COLOR_OPACITY
+                };
+                Some(color.with_opacity(opacity))
+            }
+            None => pane_row_background(
                 None,
                 false,
                 is_in_multi_selection,
@@ -1285,23 +1306,36 @@ pub(super) fn status_row_look(
                 is_being_dragged,
                 theme,
             ),
+        };
+        return StatusRowLook {
+            background,
             border: None,
             drop_shadow: None,
         };
     }
+    let tint = pane_color.map(|color| color.with_opacity(STATUS_ROW_SELECTED_COLOR_OPACITY));
+    let border = pane_color.map(|color| color.with_opacity(STATUS_ROW_SELECTED_BORDER_OPACITY));
     if theme.inferred_color_scheme() == ColorScheme::LightOnDark {
         // A lighter pane. No shadow: the renderer draws a shadow under the
         // whole rect, so it would darken this translucent card.
         StatusRowLook {
-            background: Some(theme.foreground().with_opacity(11)),
-            border: Some(theme.foreground().with_opacity(9)),
+            background: Some(tint.unwrap_or_else(|| theme.foreground().with_opacity(11))),
+            border: Some(border.unwrap_or_else(|| theme.foreground().with_opacity(9))),
             drop_shadow: None,
         }
     } else {
         // An opaque card lifted by a soft shadow.
+        let background = theme.background().into_solid();
+        let background = tint.map_or(background, |tint| {
+            ColorU {
+                a: OPAQUE,
+                ..background
+            }
+            .blend(&tint.into_solid())
+        });
         StatusRowLook {
-            background: Some(WarpThemeFill::Solid(theme.background().into_solid())),
-            border: Some(theme.foreground().with_opacity(6)),
+            background: Some(WarpThemeFill::Solid(background)),
+            border: Some(border.unwrap_or_else(|| theme.foreground().with_opacity(6))),
             drop_shadow: Some(DropShadow {
                 color: ColorU::new(0, 0, 0, 26),
                 offset: vec2f(0., 1.),

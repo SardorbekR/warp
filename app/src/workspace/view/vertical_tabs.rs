@@ -431,10 +431,10 @@ fn render_pane_row_element(
     let is_selected = is_active_tab && is_focused;
     let show_pin = FeatureFlag::PinnedTabs.is_enabled() && is_pinned && !container_is_hovered;
     let mut row = Hoverable::new(mouse_state, move |state| {
-        // Status-ordered rows (fork) have their own look, with the selected
-        // row raised as a card.
+        // Status-ordered rows (fork) have their own tints and selected card styling.
         let status_row_look = status_row_click.is_some().then(|| {
             status_list::status_row_look(
+                pane_color,
                 is_selected,
                 is_in_multi_selection,
                 state.is_hovered(),
