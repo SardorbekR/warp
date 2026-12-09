@@ -1,8 +1,8 @@
 //! No top bar (fork feature, macOS). While the vertical tabs panel is open as
 //! the first panel on the left, the window has no bar across its top: the
-//! panel's top row holds the traffic lights and the bar's buttons, and the tab
-//! content gets a slim header with the session's name, its folder and the code
-//! review button.
+//! panel's top row holds the traffic lights, the bar's buttons and a file
+//! explorer button, and the tab content gets a slim header with the session's
+//! name, its folder and the code review button.
 //!
 //! Both rows sit in the native titlebar band, which keeps the bar's height
 //! (see `Workspace::update_titlebar_height`), so their empty space still drags
@@ -40,6 +40,7 @@ use crate::network::NetworkStatus;
 use crate::palette::PaletteMode;
 use crate::pane_group::PaneGroup;
 use crate::server::telemetry::PaletteSource;
+use crate::settings::CodeSettings;
 use crate::terminal::TerminalView;
 use crate::terminal::view::init::{ATTACH_FILE_KEYBINDING, OPEN_CLI_AGENT_RICH_INPUT_KEYBINDING};
 use crate::terminal::view::use_agent_footer::{
@@ -162,8 +163,9 @@ impl Workspace {
 
     /// The vertical tabs panel's top row without the top bar: room for the
     /// traffic lights, the bar's buttons except code review (which the session
-    /// header shows), search and settings, with `new_tab_button` at the end.
-    /// Its empty space is left to the window, to drag it or zoom it.
+    /// header shows) with the file explorer button right after the tabs panel
+    /// button, search and settings, with `new_tab_button` at the end. Its empty
+    /// space is left to the window, to drag it or zoom it.
     pub(super) fn render_tabs_panel_top_row(
         &self,
         new_tab_button: Box<dyn Element>,
@@ -182,6 +184,11 @@ impl Workspace {
                 continue;
             }
             if let Some(button) = self.render_header_toolbar_button(&item, appearance, app) {
+                buttons.add_child(button);
+            }
+            if item == HeaderToolbarItemKind::TabsPanel
+                && let Some(button) = self.render_tabs_panel_file_explorer_button(appearance, app)
+            {
                 buttons.add_child(button);
             }
         }
@@ -236,6 +243,44 @@ impl Workspace {
                     .finish(),
             )
             .with_height(TAB_BAR_HEIGHT)
+            .finish(),
+        )
+    }
+
+    /// The button that opens and closes the file explorer in the left panel, like the coding
+    /// agent toolbar's, for whichever tab is active. `None` while the project explorer is turned
+    /// off.
+    fn render_tabs_panel_file_explorer_button(
+        &self,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Option<Box<dyn Element>> {
+        if !(cfg!(feature = "local_fs") && *CodeSettings::as_ref(app).show_project_explorer) {
+            return None;
+        }
+        let is_open = self.active_tab_pane_group().as_ref(app).left_panel_open
+            && self.left_panel_view.as_ref(app).is_file_tree_active();
+        Some(
+            Container::new(
+                Align::new(
+                    self.render_tab_bar_icon_button(
+                        appearance,
+                        icons::Icon::FileCopy,
+                        &self.mouse_states.tabs_panel_file_explorer,
+                        WorkspaceAction::ToggleProjectExplorer,
+                        "File explorer".to_string(),
+                        keybinding_name_to_display_string(
+                            TOGGLE_PROJECT_EXPLORER_BINDING_NAME,
+                            app,
+                        ),
+                        is_open,
+                        false,
+                    )
+                    .finish(),
+                )
+                .finish(),
+            )
+            .with_margin_left(TAB_BAR_ICON_PADDING)
             .finish(),
         )
     }
@@ -473,13 +518,6 @@ impl Workspace {
                 },
                 OPEN_CLI_AGENT_RICH_INPUT_KEYBINDING,
                 is_rich_input_open,
-            ),
-            SessionHeaderAgentControl::ToggleFileExplorer => (
-                icons::Icon::FileCopy,
-                &self.mouse_states.session_header_file_explorer,
-                "Open file explorer",
-                TOGGLE_PROJECT_EXPLORER_BINDING_NAME,
-                false,
             ),
             SessionHeaderAgentControl::AttachFile => (
                 icons::Icon::Plus,

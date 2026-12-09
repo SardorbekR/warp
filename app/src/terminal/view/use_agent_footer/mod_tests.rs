@@ -714,9 +714,9 @@ fn cli_agent_footer_stays_under_the_agent_in_other_windows() {
     })
 }
 
-/// Fork: the session header shows the toolbar's Rich Input, file explorer and attach buttons
-/// that the toolbar's layout has, in the header's own order, and nothing for a terminal without a
-/// coding agent or with the toolbar turned off.
+/// Fork: the session header shows the toolbar's Rich Input and attach buttons that the toolbar's
+/// layout has, in the header's own order, and nothing for a terminal without a coding agent or with
+/// the toolbar turned off.
 #[test]
 fn session_header_agent_controls_follow_the_toolbar() {
     App::test((), |mut app| async move {
@@ -747,12 +747,14 @@ fn session_header_agent_controls_follow_the_toolbar() {
             let controls = view
                 .session_header_agent_controls(ctx)
                 .expect("a Claude session should have toolbar controls");
-            let mut expected = vec![SessionHeaderAgentControl::ToggleRichInput];
-            if AgentToolbarItemKind::FileExplorer.is_available(ctx) {
-                expected.push(SessionHeaderAgentControl::ToggleFileExplorer);
-            }
-            expected.push(SessionHeaderAgentControl::AttachFile);
-            assert_eq!(controls.buttons, expected);
+            assert_eq!(
+                controls.buttons,
+                vec![
+                    SessionHeaderAgentControl::ToggleRichInput,
+                    SessionHeaderAgentControl::AttachFile,
+                ],
+                "the file explorer has its own button in the tabs panel's top row",
+            );
             assert_eq!(controls.git_branch, None);
             assert!(!controls.is_rich_input_open);
         });

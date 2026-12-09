@@ -601,7 +601,8 @@ impl TerminalView {
 
     /// Fork: the coding agent toolbar's controls that the window's session header shows for
     /// this terminal, or `None` when it runs no coding agent with a toolbar. Only the controls
-    /// that the user's toolbar layout has and that the header doesn't already show.
+    /// that the user's toolbar layout has, less those the window shows anyway: the folder and code
+    /// changes in the header, and the file explorer in the tabs panel's top row.
     pub(crate) fn session_header_agent_controls(
         &self,
         app: &AppContext,
@@ -631,9 +632,6 @@ impl TerminalView {
             match item {
                 AgentToolbarItemKind::RichInput if FeatureFlag::CLIAgentRichInput.is_enabled() => {
                     layout_controls.push(SessionHeaderAgentControl::ToggleRichInput);
-                }
-                AgentToolbarItemKind::FileExplorer if item.is_available(app) => {
-                    layout_controls.push(SessionHeaderAgentControl::ToggleFileExplorer);
                 }
                 AgentToolbarItemKind::FileAttach => {
                     layout_controls.push(SessionHeaderAgentControl::AttachFile);
@@ -677,9 +675,6 @@ impl TerminalView {
         let action = match control {
             SessionHeaderAgentControl::ToggleRichInput => {
                 Some(AgentInputFooterAction::ToggleRichInput)
-            }
-            SessionHeaderAgentControl::ToggleFileExplorer => {
-                Some(AgentInputFooterAction::ToggleFileExplorer)
             }
             SessionHeaderAgentControl::AttachFile => Some(AgentInputFooterAction::SelectFile),
             SessionHeaderAgentControl::PluginChip => footer
@@ -1530,7 +1525,6 @@ impl UseAgentToolbar {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionHeaderAgentControl {
     ToggleRichInput,
-    ToggleFileExplorer,
     AttachFile,
     /// The plugin chip: install or update the agent's Warp plugin, or show how to.
     PluginChip,
@@ -1540,11 +1534,7 @@ pub enum SessionHeaderAgentControl {
 impl SessionHeaderAgentControl {
     /// The header's icon buttons, in the order it shows them: the most used first, whatever the
     /// toolbar's layout.
-    const HEADER_BUTTON_ORDER: [Self; 3] = [
-        Self::ToggleRichInput,
-        Self::ToggleFileExplorer,
-        Self::AttachFile,
-    ];
+    const HEADER_BUTTON_ORDER: [Self; 2] = [Self::ToggleRichInput, Self::AttachFile];
 }
 
 /// Fork: what the session header shows of a terminal's coding agent toolbar.

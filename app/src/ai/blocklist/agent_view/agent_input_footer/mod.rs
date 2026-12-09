@@ -115,10 +115,10 @@ use crate::view_components::ToastLink;
 use crate::view_components::action_button::{
     ActionButton, ActionButtonTheme, AdjoinedSide, ButtonSize, KeystrokeSource, TooltipAlignment,
 };
-use crate::workspace::ToastStack;
 #[cfg(not(target_family = "wasm"))]
 use crate::workspace::WorkspaceAction;
 use crate::workspace::view::TOGGLE_PROJECT_EXPLORER_BINDING_NAME;
+use crate::workspace::{ToastStack, agent_toolbar_placement};
 use crate::workspaces::user_workspaces::{UserWorkspaces, UserWorkspacesEvent};
 use crate::workspaces::workspace::ChargeUnit;
 
@@ -1741,6 +1741,19 @@ impl AgentInputFooter {
             .cli_agent_footer_chip_selection
             .right_items();
 
+        // Fork: while the window's session header holds the toolbar (see
+        // `workspace::agent_toolbar_placement`), it shows the folder, so the row leaves the folder
+        // chip out. A child's window is this view's current one.
+        let header_shows_folder =
+            agent_toolbar_placement::is_in_session_header(self.rich_input_button.window_id(app));
+        let is_shown = |item: &&AgentToolbarItemKind| {
+            !(header_shows_folder
+                && matches!(
+                    item,
+                    AgentToolbarItemKind::ContextChip(ContextChipKind::WorkingDirectory)
+                ))
+        };
+
         let mut left_buttons = Wrap::row()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
@@ -1796,7 +1809,7 @@ impl AgentInputFooter {
             left_buttons.add_child(chip_with_dismiss);
         }
 
-        for item in &left_items {
+        for item in left_items.iter().filter(is_shown) {
             if let Some(element) = self.render_cli_toolbar_item(
                 item,
                 &shared_status,
@@ -1812,7 +1825,7 @@ impl AgentInputFooter {
             .with_main_axis_size(MainAxisSize::Min)
             .with_spacing(4.);
 
-        for item in &right_items {
+        for item in right_items.iter().filter(is_shown) {
             if let Some(element) = self.render_cli_toolbar_item(
                 item,
                 &shared_status,
