@@ -137,12 +137,28 @@ pub(crate) fn migrate_legacy_background_backdrop(ctx: &mut AppContext) {
 }
 
 impl ZoomLevel {
-    /// Available zoom values (percent): 50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 225, 250, 300, 350.
+    /// Available zoom values (percent): every 5 from 50 to 150, then 175, 200, 225, 250, 300, 350.
     /// This corresponds to a zoom factor range of [0.5, 3.5].
     /// Used for zoom level adjustments and the zoom dropdown in appearance settings.
-    pub const VALUES: [u16; 15] = [
-        50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 225, 250, 300, 350,
+    ///
+    /// Fork: 5% steps up to 150%, so the zoom keys can land on an in-between size (upstream steps
+    /// by 10 to 25%).
+    pub const VALUES: [u16; 27] = [
+        50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130, 135, 140, 145,
+        150, 175, 200, 225, 250, 300, 350,
     ];
+
+    /// The zoom level one step up or down from `current` in [`Self::VALUES`]. A level that isn't
+    /// one of them (e.g. typed into the settings file) steps to the nearest one in that direction;
+    /// past either end, `current` stays.
+    pub fn adjacent(current: u16, increase: bool) -> u16 {
+        let next = if increase {
+            Self::VALUES.iter().find(|zoom| **zoom > current)
+        } else {
+            Self::VALUES.iter().rev().find(|zoom| **zoom < current)
+        };
+        next.copied().unwrap_or(current)
+    }
 
     /// Returns the current [`ZoomLevel`] as a percentage (so that it be can be used as a zoom factor).
     pub fn as_zoom_factor(&self) -> f32 {
@@ -219,3 +235,7 @@ impl BackgroundOpacity {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "window_settings_tests.rs"]
+mod tests;

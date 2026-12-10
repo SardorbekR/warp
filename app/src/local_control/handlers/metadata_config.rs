@@ -548,7 +548,7 @@ fn adjust_zoom(
     ctx: &mut ModelContext<LocalControlBridge>,
 ) -> Result<(), ControlError> {
     let current = *WindowSettings::as_ref(ctx).zoom_level.value();
-    let next = adjacent_zoom_level(current, increase);
+    let next = ZoomLevel::adjacent(current, increase);
     WindowSettings::handle(ctx)
         .update(ctx, |window_settings, ctx| {
             window_settings.zoom_level.set_value(next, ctx)
@@ -564,23 +564,6 @@ fn reset_zoom(ctx: &mut ModelContext<LocalControlBridge>) -> Result<(), ControlE
                 .set_value(ZoomLevel::default_value(), ctx)
         })
         .map_err(|err| settings_write_error(ActionKind::AppearanceZoomReset, err))
-}
-
-fn adjacent_zoom_level(current: u16, increase: bool) -> u16 {
-    let default_index = ZoomLevel::VALUES
-        .iter()
-        .position(|zoom| *zoom == ZoomLevel::default_value())
-        .unwrap_or(0);
-    let current_index = ZoomLevel::VALUES
-        .iter()
-        .position(|zoom| *zoom == current)
-        .unwrap_or(default_index);
-    let next_index = if increase {
-        (current_index + 1).min(ZoomLevel::VALUES.len() - 1)
-    } else {
-        current_index.saturating_sub(1)
-    };
-    ZoomLevel::VALUES[next_index]
 }
 
 fn set_allowlisted_setting(
