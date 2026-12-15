@@ -1,0 +1,8 @@
+{
+  "name": "peek",
+  "version": "0.1.0",
+  "description": "Small pictures of the images Claude reads, under \"Read N files\", and of the image files a reply names.",
+  "author": {
+    "name": "SardorbekR"
+  }
+}

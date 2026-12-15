@@ -11,6 +11,11 @@
       "name": "jump",
       "source": "./jump",
       "description": "Marks Claude's replies and your prompts with a colored bar; Option+Up/Down jumps between them, skipping tool calls, output and diffs."
+    },
+    {
+      "name": "peek",
+      "source": "./peek",
+      "description": "Small pictures of the images Claude reads, under \"Read N files\", and of the image files a reply names."
     }
   ]
 }
