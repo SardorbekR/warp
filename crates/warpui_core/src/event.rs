@@ -21,6 +21,7 @@ impl DispatchedEvent {
         match self.event {
             Event::KeyDown { .. } => Some(&self.event),
             Event::ScrollWheel { position, .. }
+            | Event::Magnify { position, .. }
             | Event::LeftMouseDown { position, .. }
             | Event::LeftMouseUp { position, .. }
             | Event::LeftMouseDragged { position, .. }
@@ -103,6 +104,13 @@ pub enum Event {
         position: Vector2F,
         delta: Vector2F,
         precise: bool,
+        modifiers: ModifiersState,
+    },
+    /// A trackpad pinch (the macOS magnify gesture). `magnification` is the change in scale
+    /// since the previous event of the gesture: 0.1 asks for 10% bigger, -0.1 for 10% smaller.
+    Magnify {
+        position: Vector2F,
+        magnification: f32,
         modifiers: ModifiersState,
     },
     LeftMouseDown {
@@ -260,6 +268,7 @@ impl InBoundsExt for Event {
         // mouse - so for all such cases, lets just return true.
         match self {
             Event::ScrollWheel { position, .. }
+            | Event::Magnify { position, .. }
             | Event::LeftMouseDown { position, .. }
             | Event::LeftMouseUp { position, .. }
             | Event::LeftMouseDragged { position, .. }
@@ -296,6 +305,15 @@ impl Scale for Event {
                 position: position.scale_up(zoom_factor),
                 delta,
                 precise,
+                modifiers,
+            },
+            Event::Magnify {
+                position,
+                magnification,
+                modifiers,
+            } => Event::Magnify {
+                position: position.scale_up(zoom_factor),
+                magnification,
                 modifiers,
             },
             Event::LeftMouseDown {

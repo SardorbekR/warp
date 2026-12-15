@@ -257,6 +257,11 @@ void warp_marked_text_cleared(WarpHostView *);
     if (self.readyForWarp) warp_handle_view_event(self, event, NO);
 }
 
+// Trackpad pinch. Forwarded like scrolling; views that don't handle it ignore it.
+- (void)magnifyWithEvent:(NSEvent *)event {
+    if (self.readyForWarp) warp_handle_view_event(self, event, NO);
+}
+
 - (void)mouseMoved:(NSEvent *)event {
     if (self.readyForWarp) warp_handle_view_event(self, event, NO);
 }

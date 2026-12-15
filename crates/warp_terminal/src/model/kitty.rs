@@ -1,7 +1,8 @@
 use std::cmp::min;
 use std::io::Read;
+use std::str;
 #[cfg(feature = "local_fs")]
-use std::{env, fs, str};
+use std::{env, fs};
 
 use anyhow::Result;
 use base64::Engine;
@@ -132,9 +133,12 @@ impl TryFrom<KittyMessage> for KittyImage {
         let decoded_data =
             decode_kitty_image_data(message.payload, message.control_data.compressed)?;
 
+        // The file an image was read from (`t=f`), kept so the UI can offer to open it.
+        let mut source_path = None;
         let decoded_data = match message.control_data.transmission_medium {
             KittyTransmissionMedium::Direct => decoded_data,
             KittyTransmissionMedium::SimpleFile => {
+                source_path = str::from_utf8(&decoded_data).ok().map(str::to_owned);
                 cfg_if::cfg_if! {
                     if #[cfg(feature = "local_fs")] {
                         read_file(decoded_data, false)?
@@ -163,8 +167,10 @@ impl TryFrom<KittyMessage> for KittyImage {
             }
         };
 
+        let mut metadata = KittyImageMetadata::from(message.control_data);
+        metadata.source_path = source_path;
         Ok(Self {
-            metadata: KittyImageMetadata::from(message.control_data),
+            metadata,
             data: decoded_data,
         })
     }
@@ -364,7 +370,7 @@ impl TryFrom<KittyMessage> for KittyAction {
                     };
                     let mut image = KittyImage::try_from(message)?;
                     if image.metadata.pixel_data_format == KittyPixelDataFormat::Png {
-                        image = set_kitty_png_size(image)?;
+                        image = decode_for_placeholder(image)?;
                     } else {
                         image = set_kitty_rgb_headers(image)?;
                     }
@@ -484,6 +490,8 @@ pub struct KittyImageMetadata {
     pub image_size: Vector2F,
     /// Virtual placements (`U=1`) of this image, oldest first.
     pub virtual_placements: Vec<KittyVirtualPlacement>,
+    /// The file the image was read from, when it was sent as a file path (`t=f`).
+    pub source_path: Option<String>,
 }
 
 impl KittyImageMetadata {
@@ -579,6 +587,7 @@ impl From<KittyControlData> for KittyImageMetadata {
             image_size: Vector2F::new(control_data.width as f32, control_data.height as f32),
             transmission_medium: control_data.transmission_medium,
             virtual_placements: Vec::new(),
+            source_path: None,
         }
     }
 }
@@ -838,12 +847,36 @@ pub fn parse_kitty_chunk(chunk: Vec<u8>) -> KittyChunk {
     }
 }
 
+/// The largest file a kitty image may be read from.
+#[cfg(feature = "local_fs")]
+const MAX_KITTY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 #[cfg(feature = "local_fs")]
 fn read_file(decoded_payload: Vec<u8>, is_temp: bool) -> Result<Vec<u8>, InvalidKittyPayload> {
     let path = match str::from_utf8(&decoded_payload[..]) {
         Ok(path) => path,
         Err(err) => return Err(KittyDecodeError::InvalidUtf8(err.to_string()).into()),
     };
+
+    // Only read regular files of a sane size: a path such as /dev/zero would never end.
+    match fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(InvalidKittyPayload::FileError(FileError::FileReadError(
+                "not a regular file".to_string(),
+            )));
+        }
+        Ok(metadata) if metadata.len() > MAX_KITTY_FILE_BYTES => {
+            return Err(InvalidKittyPayload::FileError(FileError::FileReadError(
+                format!("file is larger than {MAX_KITTY_FILE_BYTES} bytes"),
+            )));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return Err(InvalidKittyPayload::FileError(FileError::FileReadError(
+                err.to_string(),
+            )));
+        }
+    }
 
     let data = match fs::read(path) {
         Ok(data) => data,
@@ -1037,6 +1070,38 @@ pub fn set_kitty_png_size(mut image: KittyImage) -> Result<KittyImage, KittyPngE
 
     image.metadata.image_size = image_size.to_f32();
 
+    Ok(image)
+}
+
+/// The longest side, in pixels, kept of an image shown through Unicode placeholders. In practice
+/// these are small thumbnails, and a preview of the full picture loads its file itself.
+const MAX_PLACEHOLDER_IMAGE_SIDE: u32 = 1536;
+
+/// Decodes an encoded image once, shrinks it to at most [`MAX_PLACEHOLDER_IMAGE_SIDE`] pixels on
+/// its longest side, and passes it on as raw RGBA. The UI thread then only wraps the pixels
+/// instead of decoding the file a second time. The metadata keeps the image's original size.
+pub fn decode_for_placeholder(mut image: KittyImage) -> Result<KittyImage, KittyPngError> {
+    let decoded = image::load_from_memory(&image.data)
+        .map_err(|err| KittyPngError::InvalidBytes(err.to_string()))?;
+    let (width, height) = (decoded.width(), decoded.height());
+    if width == 0 || height == 0 {
+        return Err(KittyPngError::InvalidBytes("Image has no pixels.".to_string()));
+    }
+    let decoded = if width.max(height) > MAX_PLACEHOLDER_IMAGE_SIDE {
+        decoded.thumbnail(MAX_PLACEHOLDER_IMAGE_SIDE, MAX_PLACEHOLDER_IMAGE_SIDE)
+    } else {
+        decoded
+    };
+    let rgba = decoded.into_rgba8();
+    let (kept_width, kept_height) = rgba.dimensions();
+    image.data = CustomImageHeader::prepend_custom_header(
+        rgba.into_raw(),
+        kept_width,
+        kept_height,
+        CustomImageFormat::Rgba,
+    )
+    .map_err(|err| KittyPngError::InvalidBytes(format!("{err:?}")))?;
+    image.metadata.image_size = Vector2F::new(width as f32, height as f32);
     Ok(image)
 }
 

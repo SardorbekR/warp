@@ -63,6 +63,7 @@ fn test_kitty_image_metadata() -> KittyImageMetadata {
         transmission_medium: KittyTransmissionMedium::Direct,
         image_size: Vector2F::new(10.0, 10.0),
         virtual_placements: Vec::new(),
+        source_path: None,
     }
 }
 

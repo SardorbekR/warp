@@ -117,3 +117,69 @@ fn virtual_placements_are_replaced_by_id_removed_and_capped() {
     metadata.remove_virtual_placements(None);
     assert!(metadata.virtual_placements.is_empty());
 }
+
+#[test]
+fn placeholder_images_are_decoded_once_into_raw_pixels() {
+    let result = action(&format!("a=T,U=1,q=2,f=100,i=9,c=4,r=2;{PNG_4X2}"));
+    let Ok(KittyAction::StoreAndPlaceVirtual(store)) = result else {
+        panic!("expected StoreAndPlaceVirtual, got {result:?}");
+    };
+    // Raw RGBA behind Warp's header: 4 x 2 pixels, 4 bytes each.
+    assert!(store.image.data.starts_with(b"warp-img:"));
+    assert!(store.image.data.ends_with(&[255, 0, 0, 255]));
+    assert_eq!(store.image.metadata.image_size, Vector2F::new(4.0, 2.0));
+    assert_eq!(store.image.metadata.source_path, None);
+}
+
+#[test]
+fn large_placeholder_images_are_shrunk_but_keep_their_size() {
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(4000, 1000, image::Rgba([0, 0, 255, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+    let image = decode_for_placeholder(KittyImage {
+        metadata: KittyImageMetadata::default(),
+        data: png,
+    })
+    .expect("decode");
+    assert_eq!(image.metadata.image_size, Vector2F::new(4000.0, 1000.0));
+    let expected_bytes = (MAX_PLACEHOLDER_IMAGE_SIDE * (MAX_PLACEHOLDER_IMAGE_SIDE / 4) * 4) as usize;
+    let header_len = image.data.len() - expected_bytes;
+    assert!(image.data.starts_with(b"warp-img:rgba:1536:384:"));
+    assert_eq!(header_len, "warp-img:rgba:1536:384:".len());
+}
+
+#[cfg(feature = "local_fs")]
+#[test]
+fn file_images_remember_their_path_and_refuse_special_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("shot.png");
+    std::fs::write(
+        &path,
+        base64::engine::general_purpose::STANDARD
+            .decode(PNG_4X2)
+            .expect("png"),
+    )
+    .expect("write png");
+    let encoded_path =
+        base64::engine::general_purpose::STANDARD.encode(path.to_string_lossy().as_bytes());
+
+    let result = action(&format!("a=T,U=1,q=1,f=100,t=f,i=11,c=4,r=2,p=1;{encoded_path}"));
+    let Ok(KittyAction::StoreAndPlaceVirtual(store)) = result else {
+        panic!("expected StoreAndPlaceVirtual, got {result:?}");
+    };
+    assert_eq!(
+        store.image.metadata.source_path.as_deref(),
+        Some(path.to_string_lossy().as_ref())
+    );
+
+    // A directory is not a regular file.
+    let encoded_dir =
+        base64::engine::general_purpose::STANDARD.encode(dir.path().to_string_lossy().as_bytes());
+    assert!(matches!(
+        action(&format!("a=T,U=1,q=1,f=100,t=f,i=12,c=4,r=2;{encoded_dir}")),
+        Err(KittyError::InvalidKittyAction(
+            InvalidKittyAction::InvalidKittyPayload(InvalidKittyPayload::FileError(_))
+        ))
+    ));
+}
