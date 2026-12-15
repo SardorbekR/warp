@@ -2437,8 +2437,7 @@ fn kitty_unicode_placeholders_keep_a_virtual_placement_and_follow_deletes() {
     // color (2896455 = 44;50;71), row 0, columns 0 and 1.
     let id = 2_896_455;
     terminal.process_bytes(
-        format!("\x1b_Ga=T,U=1,q=2,f=100,i={id},c=12,r=4,p=1;{KITTY_TEST_PNG_4X2}\x1b\\")
-            .as_str(),
+        format!("\x1b_Ga=T,U=1,q=2,f=100,i={id},c=12,r=4,p=1;{KITTY_TEST_PNG_4X2}\x1b\\").as_str(),
     );
     assert_eq!(
         kitty_virtual_placements(&terminal, id),

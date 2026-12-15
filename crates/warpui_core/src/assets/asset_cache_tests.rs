@@ -175,7 +175,11 @@ fn forgetting_an_asset_drops_it_unless_it_is_still_loading() {
         },
         asset_type: TypeId::of::<String>(),
     };
-    let (loaded, loading, missing) = (handle("loaded.png"), handle("loading.png"), handle("missing.png"));
+    let (loaded, loading, missing) = (
+        handle("loaded.png"),
+        handle("loading.png"),
+        handle("missing.png"),
+    );
     let mut assets = HashMap::from([
         (
             loaded.clone(),

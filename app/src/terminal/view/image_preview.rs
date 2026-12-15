@@ -17,13 +17,17 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context as _, anyhow};
 use bytes::Bytes;
-use warpui::assets::asset_cache::{AssetCache, AssetSource, AssetState, AsyncAssetId, AsyncAssetType};
+use warpui::assets::asset_cache::{
+    AssetCache, AssetSource, AssetState, AsyncAssetId, AsyncAssetType,
+};
+use warpui::r#async::{SpawnedFutureHandle, Timer};
 use warpui::color::ColorU;
 use warpui::elements::{
-    Border, Container, CornerRadius, CrossAxisAlignment, DropShadow, Fill, Flex,
-    Hoverable, MainAxisAlignment, MainAxisSize, MouseStateHandle, OffsetPositioning, OffsetType,
-    ParentElement as _, Point as UiPoint, PositionedElementOffsetBounds, PositioningAxis, Radius,
-    Stack, XAxisAnchor, YAxisAnchor, ZIndex, AnchorPair,
+    AnchorPair, Border, ChildAnchor, Container, CornerRadius, CrossAxisAlignment, DropShadow, Fill,
+    Flex, Hoverable, MainAxisAlignment, MainAxisSize, MouseStateHandle, OffsetPositioning,
+    OffsetType, ParentAnchor, ParentElement as _, ParentOffsetBounds, Point as UiPoint,
+    PositionedElementOffsetBounds, PositioningAxis, Radius, Stack, Text, XAxisAnchor, YAxisAnchor,
+    ZIndex,
 };
 use warpui::event::DispatchedEvent;
 use warpui::fonts::{Properties, Weight};
@@ -34,8 +38,6 @@ use warpui::image_cache::{
     ImageCache, ImageType, StaticImage,
 };
 use warpui::platform::Cursor;
-use warpui::r#async::{SpawnedFutureHandle, Timer};
-use warpui::elements::Text;
 use warpui::{
     AfterLayoutContext, AppContext, ClipBounds, Element, Event, EventContext, LayoutContext,
     PaintContext, SingletonEntity as _, SizeConstraint, ViewContext,
@@ -43,7 +45,9 @@ use warpui::{
 
 use super::{GridHighlightedLink, TerminalAction, TerminalView};
 use crate::appearance::Appearance;
-use crate::terminal::grid_renderer::{HOVERED_LINK_FIRST_CELL_POSITION_ID, kitty_image_position_id};
+use crate::terminal::grid_renderer::{
+    HOVERED_LINK_FIRST_CELL_POSITION_ID, kitty_image_position_id,
+};
 use crate::terminal::model::image_map::StoredImageMetadata;
 use crate::terminal::model::index::Point;
 use crate::terminal::model::terminal_model::WithinModel;
@@ -196,12 +200,32 @@ fn file_uri_path(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(path.into_owned()))
 }
 
+/// The file a picture was copied from, when a file beside the copy, `<copy>.source`, holds the
+/// original's absolute path. The Claude add-on "peek" draws its thumbnails from such copies
+/// (smaller PNGs: Claude Code draws only PNG files), so the card can show the original.
+fn copied_from(copy: &Path) -> Option<PathBuf> {
+    const MAX_NOTE_BYTES: u64 = 4096;
+    let mut note = copy.as_os_str().to_owned();
+    note.push(".source");
+    let note = PathBuf::from(note);
+    let metadata = std::fs::metadata(&note).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_NOTE_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(&note).ok()?;
+    let original = PathBuf::from(text.trim_end_matches(['\n', '\r']));
+    (original.is_absolute() && original != copy && original.is_file()).then_some(original)
+}
+
 /// What the mouse is on.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum ImagePreviewTarget {
     /// A picture a program drew with kitty placeholders, and the file it came from when the
     /// program sent a path.
-    Thumbnail { image_id: u32, path: Option<PathBuf> },
+    Thumbnail {
+        image_id: u32,
+        path: Option<PathBuf>,
+    },
     /// A path to an image file in the terminal's text.
     FileLink { path: PathBuf },
 }
@@ -238,6 +262,10 @@ struct OpenImagePreview {
     target: ImagePreviewTarget,
     source: AssetSource,
     details: ImageDetails,
+    /// For a path: where its first cell was on screen the last time it was underlined. The
+    /// underline, and the position saved with it, go away once the mouse leaves the path for the
+    /// card, and the card must stay put.
+    link_anchor: Cell<Option<RectF>>,
 }
 
 struct PendingImagePreview {
@@ -403,7 +431,10 @@ fn card_placement(
         long = long.min(image_long.max(MIN_LONG_SIDE));
     }
     let shaped = image_size * (long / image_long);
-    let size = vec2f(shaped.x().max(MIN_SHORT_SIDE), shaped.y().max(MIN_SHORT_SIDE));
+    let size = vec2f(
+        shaped.x().max(MIN_SHORT_SIDE),
+        shaped.y().max(MIN_SHORT_SIDE),
+    );
 
     let space_above = anchor.min_y() - CARD_GAP - WINDOW_MARGIN;
     let space_below = window_size.y() - anchor.max_y() - CARD_GAP - WINDOW_MARGIN;
@@ -437,11 +468,12 @@ fn resized_long_side(
     // The card keeps its shape, so follow the direction the mouse moved most, relative to the
     // card's size.
     let (relative_x, relative_y) = (grow.x() / start_size.x(), grow.y() / start_size.y());
-    let scale = 1. + if relative_x.abs() >= relative_y.abs() {
-        relative_x
-    } else {
-        relative_y
-    };
+    let scale = 1.
+        + if relative_x.abs() >= relative_y.abs() {
+            relative_x
+        } else {
+            relative_y
+        };
     let long = start_size.x().max(start_size.y()) * scale;
     long.is_finite()
         .then(|| long.clamp(MIN_LONG_SIDE, MAX_LONG_SIDE))
@@ -473,9 +505,14 @@ fn human_bytes(bytes: u64) -> String {
 /// Reads and decodes an image file for the card, off the main thread: shrunk to at most
 /// [`MAX_DECODED_SIDE`] and passed on as raw pixels, so the main thread only wraps them.
 fn decode_preview_file(path: &Path, size_key: &str) -> anyhow::Result<Bytes> {
+    use image::ImageDecoder as _;
+
     let metadata = std::fs::metadata(path).context("reading file metadata")?;
     anyhow::ensure!(metadata.is_file(), "not a regular file");
-    anyhow::ensure!(metadata.len() <= MAX_FILE_BYTES, "file too large to preview");
+    anyhow::ensure!(
+        metadata.len() <= MAX_FILE_BYTES,
+        "file too large to preview"
+    );
     let data = std::fs::read(path).context("reading file")?;
 
     let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
@@ -485,8 +522,17 @@ fn decode_preview_file(path: &Path, size_key: &str) -> anyhow::Result<Bytes> {
     limits.max_image_width = Some(MAX_SOURCE_SIDE);
     limits.max_image_height = Some(MAX_SOURCE_SIDE);
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits);
-    let decoded = reader.decode().context("decoding image")?;
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().context("reading image")?;
+    limits
+        .reserve(decoder.total_bytes())
+        .context("image too large to preview")?;
+    // Photos are often stored sideways, with the way to turn them in their metadata.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder).context("decoding image")?;
+    decoded.apply_orientation(orientation);
 
     let (width, height) = (decoded.width(), decoded.height());
     anyhow::ensure!(width > 0 && height > 0, "image has no pixels");
@@ -682,17 +728,23 @@ impl TerminalView {
             }
         }
 
-        let link = self.highlighted_link.as_ref()?;
-        if !link.contains(position) {
+        if !self.highlighted_link.as_ref()?.contains(position) {
             return None;
         }
-        let path = match link {
-            #[cfg(feature = "local_fs")]
-            GridHighlightedLink::File(file_link) => file_link.get_inner().absolute_path.clone(),
-            GridHighlightedLink::Hyperlink { uri, .. } => file_uri_path(uri)?,
-            GridHighlightedLink::Url(_) => return None,
-        };
+        let path = self.highlighted_link_path()?;
         is_previewable_image_path(&path).then_some(ImagePreviewTarget::FileLink { path })
+    }
+
+    /// The local file the underlined link points to, if it points to one.
+    fn highlighted_link_path(&self) -> Option<PathBuf> {
+        match self.highlighted_link.as_ref()? {
+            #[cfg(feature = "local_fs")]
+            GridHighlightedLink::File(file_link) => {
+                Some(file_link.get_inner().absolute_path.clone())
+            }
+            GridHighlightedLink::Hyperlink { uri, .. } => file_uri_path(uri),
+            GridHighlightedLink::Url(_) => None,
+        }
     }
 
     /// Opens, switches or closes the card to match what the mouse is on.
@@ -769,12 +821,43 @@ impl TerminalView {
         &self,
         target: &ImagePreviewTarget,
     ) -> Option<(AssetSource, ImageDetails)> {
-        if let Some(path) = target.file_path()
-            && let Ok(metadata) = std::fs::metadata(path)
-            && metadata.is_file()
-            && metadata.len() <= MAX_FILE_BYTES
-        {
-            let (source, size_key) = preview_file_source(path, &metadata);
+        if let Some(path) = target.file_path() {
+            // A thumbnail drawn from a smaller copy is about the file it was copied from: show
+            // that file, or the copy when the card can't decode the original (HEIC, TIFF, ...).
+            let original = matches!(target, ImagePreviewTarget::Thumbnail { .. })
+                .then(|| copied_from(path))
+                .flatten();
+            let (picture, about) = match original.as_deref() {
+                Some(original) if is_previewable_image_path(original) => (original, original),
+                Some(original) => (path, original),
+                None => (path, path),
+            };
+            if let Some(found) = self.image_file_preview_source(picture, about) {
+                return Some(found);
+            }
+        }
+        match target {
+            ImagePreviewTarget::Thumbnail { image_id, .. } => Some((
+                thumbnail_source(*image_id),
+                self.thumbnail_details(*image_id),
+            )),
+            ImagePreviewTarget::FileLink { .. } => None,
+        }
+    }
+
+    /// The card for the picture in the file `picture`, saying it is the file `about` (the same
+    /// file, or the one `picture` was copied from).
+    fn image_file_preview_source(
+        &self,
+        picture: &Path,
+        about: &Path,
+    ) -> Option<(AssetSource, ImageDetails)> {
+        let metadata = std::fs::metadata(picture).ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+            return None;
+        }
+        let (source, size_key) = preview_file_source(picture, &metadata);
+        if picture == about {
             let pixel_size = ORIGINAL_SIZES
                 .lock()
                 .ok()
@@ -782,19 +865,27 @@ impl TerminalView {
             return Some((
                 source,
                 ImageDetails {
-                    path: Some(path.to_path_buf()),
+                    path: Some(about.to_path_buf()),
                     file_bytes: Some(metadata.len()),
                     pixel_size,
                     size_key: Some(size_key),
                 },
             ));
         }
-        match target {
-            ImagePreviewTarget::Thumbnail { image_id, .. } => {
-                Some((thumbnail_source(*image_id), self.thumbnail_details(*image_id)))
-            }
-            ImagePreviewTarget::FileLink { .. } => None,
-        }
+        // The copy's pixel size is not the original's, so the card leaves it out.
+        let file_bytes = std::fs::metadata(about)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|metadata| metadata.len());
+        Some((
+            source,
+            ImageDetails {
+                path: Some(about.to_path_buf()),
+                file_bytes,
+                pixel_size: None,
+                size_key: None,
+            },
+        ))
     }
 
     fn thumbnail_details(&self, image_id: u32) -> ImageDetails {
@@ -900,6 +991,7 @@ impl TerminalView {
             target,
             source,
             details,
+            link_anchor: Cell::new(None),
         });
         state.cancel_close_timer();
         ctx.notify();
@@ -916,9 +1008,22 @@ impl TerminalView {
             return;
         };
         let anchor_id = open.target.anchor_position_id();
-        // The picture or path must have been on screen in the last frame.
-        let Some(anchor) = app.element_position_by_id_at_last_frame(self.window_id, &anchor_id)
-        else {
+        let anchor = match &open.target {
+            // The picture must have been on screen in the last frame.
+            ImagePreviewTarget::Thumbnail { .. } => {
+                app.element_position_by_id_at_last_frame(self.window_id, &anchor_id)
+            }
+            ImagePreviewTarget::FileLink { path } => {
+                if self.highlighted_link_path().as_deref() == Some(path.as_path())
+                    && let Some(rect) =
+                        app.element_position_by_id_at_last_frame(self.window_id, &anchor_id)
+                {
+                    open.link_anchor.set(Some(rect));
+                }
+                open.link_anchor.get()
+            }
+        };
+        let Some(anchor) = anchor else {
             return;
         };
         let Some(window) = app.window_bounds(&self.window_id) else {
@@ -944,10 +1049,39 @@ impl TerminalView {
         };
 
         let card = self.render_image_preview_card(open, placement, appearance);
+        if matches!(open.target, ImagePreviewTarget::FileLink { .. }) {
+            // Placed from where the path was, which stays known after its underline goes.
+            let Some(terminal) = app
+                .element_position_by_id_at_last_frame(self.window_id, self.terminal_position_id())
+            else {
+                return;
+            };
+            let top = if placement.above {
+                anchor.min_y() - CARD_GAP - placement.size.y()
+            } else {
+                anchor.max_y() + CARD_GAP
+            };
+            stack.add_positioned_overlay_child(
+                card,
+                OffsetPositioning::offset_from_parent(
+                    vec2f(anchor.min_x(), top) - terminal.origin(),
+                    ParentOffsetBounds::WindowByPosition,
+                    ParentAnchor::TopLeft,
+                    ChildAnchor::TopLeft,
+                ),
+            );
+            return;
+        }
         let (y_anchors, y_offset) = if placement.above {
-            (AnchorPair::new(YAxisAnchor::Top, YAxisAnchor::Bottom), -CARD_GAP)
+            (
+                AnchorPair::new(YAxisAnchor::Top, YAxisAnchor::Bottom),
+                -CARD_GAP,
+            )
         } else {
-            (AnchorPair::new(YAxisAnchor::Bottom, YAxisAnchor::Top), CARD_GAP)
+            (
+                AnchorPair::new(YAxisAnchor::Bottom, YAxisAnchor::Top),
+                CARD_GAP,
+            )
         };
         stack.add_positioned_overlay_child(
             card,
@@ -1255,10 +1389,7 @@ impl ImagePreviewCard {
                     grip.max_y() - from_edge
                 };
                 ctx.scene
-                    .draw_rect_without_hit_recording(RectF::new(
-                        vec2f(x - dot, y),
-                        vec2f(dot, dot),
-                    ))
+                    .draw_rect_without_hit_recording(RectF::new(vec2f(x - dot, y), vec2f(dot, dot)))
                     .with_background(Fill::Solid(GRIP_COLOR))
                     .with_corner_radius(CornerRadius::with_all(Radius::Percentage(50.)));
             }
@@ -1337,7 +1468,8 @@ impl Element for ImagePreviewCard {
         }
 
         // Overlays, border and grip go above the picture.
-        ctx.scene.start_layer(ClipBounds::BoundedByActiveLayerAnd(card));
+        ctx.scene
+            .start_layer(ClipBounds::BoundedByActiveLayerAnd(card));
         if self.overlay.is_some() {
             self.paint_scrims(card, ctx);
         }

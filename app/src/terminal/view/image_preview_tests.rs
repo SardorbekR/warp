@@ -42,9 +42,18 @@ fn reads_the_path_of_file_uris() {
 
 #[test]
 fn fits_a_picture_inside_the_card_keeping_its_shape() {
-    assert_vec_near(contain_fit(vec2f(200., 100.), vec2f(100., 100.)), vec2f(100., 50.));
-    assert_vec_near(contain_fit(vec2f(100., 400.), vec2f(100., 100.)), vec2f(25., 100.));
-    assert_vec_near(contain_fit(vec2f(0., 10.), vec2f(100., 100.)), Vector2F::zero());
+    assert_vec_near(
+        contain_fit(vec2f(200., 100.), vec2f(100., 100.)),
+        vec2f(100., 50.),
+    );
+    assert_vec_near(
+        contain_fit(vec2f(100., 400.), vec2f(100., 100.)),
+        vec2f(25., 100.),
+    );
+    assert_vec_near(
+        contain_fit(vec2f(0., 10.), vec2f(100., 100.)),
+        Vector2F::zero(),
+    );
 }
 
 fn window() -> Vector2F {
@@ -92,7 +101,8 @@ fn a_small_picture_is_not_blown_up_unless_the_user_resized_a_card() {
     // Its own size, but at least the smallest card.
     assert_vec_near(placement.size, vec2f(200., 120.));
 
-    let placement = card_placement(anchor_at(600.), window(), small, 440., true).expect("placement");
+    let placement =
+        card_placement(anchor_at(600.), window(), small, 440., true).expect("placement");
     assert_vec_near(placement.size, vec2f(440., 220.));
 }
 
@@ -210,7 +220,10 @@ fn dragging_the_grip_away_from_the_card_grows_it() {
         resized_long_side(start, vec2f(9000., 500.), size, false).expect("size"),
         MAX_LONG_SIDE,
     );
-    assert_eq!(resized_long_side(start, start, Vector2F::zero(), false), None);
+    assert_eq!(
+        resized_long_side(start, start, Vector2F::zero(), false),
+        None
+    );
 }
 
 #[test]
@@ -219,7 +232,10 @@ fn describes_the_picture_size_and_file_size() {
         details_text(Some((1179, 2556)), Some(412_000)),
         Some("1179 × 2556 · 412 KB".to_owned())
     );
-    assert_eq!(details_text(Some((10, 20)), None), Some("10 × 20".to_owned()));
+    assert_eq!(
+        details_text(Some((10, 20)), None),
+        Some("10 × 20".to_owned())
+    );
     assert_eq!(details_text(None, Some(999)), Some("999 B".to_owned()));
     assert_eq!(details_text(None, None), None);
     assert_eq!(human_bytes(2_500_000), "2.5 MB");
@@ -266,4 +282,64 @@ fn refuses_folders_and_files_that_are_not_images() {
     std::fs::write(&path, b"not an image").expect("write");
     assert!(decode_preview_file(&path, "test-fake").is_err());
     assert!(decode_preview_file(&dir.path().join("missing.png"), "test-missing").is_err());
+}
+
+#[test]
+fn a_copy_names_the_file_it_was_made_from_in_a_note_beside_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let original = dir.path().join("IMG_0001.HEIC");
+    std::fs::write(&original, b"heic bytes").expect("write original");
+    let copy = dir.path().join("1f2e3d.png");
+    write_png(&copy, 4, 2);
+    let note = dir.path().join("1f2e3d.png.source");
+
+    // No note: not a copy.
+    assert_eq!(copied_from(&copy), None);
+
+    std::fs::write(&note, format!("{}\n", original.display())).expect("write note");
+    assert_eq!(copied_from(&copy), Some(original.clone()));
+
+    // A relative path, a missing file and the copy itself are ignored.
+    std::fs::write(&note, "IMG_0001.HEIC").expect("write note");
+    assert_eq!(copied_from(&copy), None);
+    std::fs::write(&note, dir.path().join("gone.png").display().to_string()).expect("write note");
+    assert_eq!(copied_from(&copy), None);
+    std::fs::write(&note, copy.display().to_string()).expect("write note");
+    assert_eq!(copied_from(&copy), None);
+}
+
+#[test]
+fn photos_are_turned_the_way_their_metadata_says() {
+    use image::ImageEncoder as _;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("photo.jpg");
+    // Stored 6 x 3, with EXIF orientation 6: shown turned 90 degrees clockwise, 3 x 6.
+    let exif = [
+        b"II*\0".as_slice(),
+        &8_u32.to_le_bytes(),
+        &1_u16.to_le_bytes(),
+        &0x0112_u16.to_le_bytes(),
+        &3_u16.to_le_bytes(),
+        &1_u32.to_le_bytes(),
+        &6_u16.to_le_bytes(),
+        &[0, 0],
+        &0_u32.to_le_bytes(),
+    ]
+    .concat();
+    let pixels = image::RgbImage::from_pixel(6, 3, image::Rgb([200, 30, 30]));
+    let mut file = std::fs::File::create(&path).expect("create");
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut file);
+    encoder.set_exif_metadata(exif).expect("exif");
+    encoder
+        .write_image(pixels.as_raw(), 6, 3, image::ExtendedColorType::Rgb8)
+        .expect("encode");
+    drop(file);
+
+    let bytes = decode_preview_file(&path, "test-photo").expect("decode");
+    assert!(bytes.starts_with(b"warp-img:rgba:3:6:"));
+    assert_eq!(
+        ORIGINAL_SIZES.lock().expect("lock").get("test-photo"),
+        Some(&(3, 6))
+    );
 }

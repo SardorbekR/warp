@@ -305,7 +305,8 @@ impl AltScreen {
 
     /// The id of the kitty image a Unicode placeholder cell at `point` shows, if any.
     pub fn kitty_placeholder_image_id_at_point(&self, point: &Point) -> Option<u32> {
-        self.grid_handler.kitty_placeholder_image_id_at_point(*point)
+        self.grid_handler
+            .kitty_placeholder_image_id_at_point(*point)
     }
 
     pub fn bounds_to_string(

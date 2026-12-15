@@ -1966,7 +1966,9 @@ fn render_kitty_placeholder_images(
         };
 
         ctx.scene
-            .start_layer(warpui::ClipBounds::BoundedByActiveLayerAnd(geometry.clip_rect));
+            .start_layer(warpui::ClipBounds::BoundedByActiveLayerAnd(
+                geometry.clip_rect,
+            ));
         // The image is part of the grid: its layer must not cover the cells for clicks and
         // scrolling, which the terminal (and the program in it) still handle.
         ctx.scene.set_active_layer_click_through();
@@ -1979,7 +1981,10 @@ fn render_kitty_placeholder_images(
         ctx.scene.stop_layer();
 
         if let Some(visible) = geometry.image_rect.intersection(geometry.clip_rect) {
-            match visible_rects.iter_mut().find(|(id, _)| *id == tile.image_id) {
+            match visible_rects
+                .iter_mut()
+                .find(|(id, _)| *id == tile.image_id)
+            {
                 Some((_, rect)) => *rect = rect.union_rect(visible),
                 None => visible_rects.push((tile.image_id, visible)),
             }
@@ -2000,7 +2005,8 @@ pub(crate) fn kitty_image_position_id(image_id: u32) -> String {
 
 /// The position id under which the renderer saves the first visible cell of the link under the
 /// mouse (for one frame), so that an overlay can be placed next to it.
-pub(crate) const HOVERED_LINK_FIRST_CELL_POSITION_ID: &str = "terminal_view:hovered_link_first_cell";
+pub(crate) const HOVERED_LINK_FIRST_CELL_POSITION_ID: &str =
+    "terminal_view:hovered_link_first_cell";
 
 /// Corner radius of images shown through kitty placeholders, so small thumbnails read as
 /// pictures rather than blocks of color.

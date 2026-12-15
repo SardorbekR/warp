@@ -22896,6 +22896,10 @@ impl TerminalView {
                 ctx.notify();
             }
             InputEvent::Escape => {
+                // An open picture card closes first, like any popup.
+                if self.dismiss_image_preview(ctx) {
+                    return;
+                }
                 if self.has_active_cli_agent_input_session(ctx) {
                     self.close_cli_agent_rich_input_and_disable_auto_toggle(ctx);
                     return;

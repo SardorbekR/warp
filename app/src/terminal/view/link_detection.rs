@@ -31,7 +31,6 @@ use warp_errors::report_error;
 
 #[cfg(feature = "local_fs")]
 use super::image_preview;
-
 use super::{FindLinkArg, TerminalEditor};
 
 // "a/" and "b/" are prefixes specific to Git Diff
