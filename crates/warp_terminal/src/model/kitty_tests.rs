@@ -143,7 +143,8 @@ fn large_placeholder_images_are_shrunk_but_keep_their_size() {
     })
     .expect("decode");
     assert_eq!(image.metadata.image_size, Vector2F::new(4000.0, 1000.0));
-    let expected_bytes = (MAX_PLACEHOLDER_IMAGE_SIDE * (MAX_PLACEHOLDER_IMAGE_SIDE / 4) * 4) as usize;
+    let expected_bytes =
+        (MAX_PLACEHOLDER_IMAGE_SIDE * (MAX_PLACEHOLDER_IMAGE_SIDE / 4) * 4) as usize;
     let header_len = image.data.len() - expected_bytes;
     assert!(image.data.starts_with(b"warp-img:rgba:1536:384:"));
     assert_eq!(header_len, "warp-img:rgba:1536:384:".len());
@@ -164,7 +165,9 @@ fn file_images_remember_their_path_and_refuse_special_files() {
     let encoded_path =
         base64::engine::general_purpose::STANDARD.encode(path.to_string_lossy().as_bytes());
 
-    let result = action(&format!("a=T,U=1,q=1,f=100,t=f,i=11,c=4,r=2,p=1;{encoded_path}"));
+    let result = action(&format!(
+        "a=T,U=1,q=1,f=100,t=f,i=11,c=4,r=2,p=1;{encoded_path}"
+    ));
     let Ok(KittyAction::StoreAndPlaceVirtual(store)) = result else {
         panic!("expected StoreAndPlaceVirtual, got {result:?}");
     };
@@ -182,4 +185,75 @@ fn file_images_remember_their_path_and_refuse_special_files() {
             InvalidKittyAction::InvalidKittyPayload(InvalidKittyPayload::FileError(_))
         ))
     ));
+}
+
+/// A shared memory object holding `bytes`, as a program sending `t=s` makes one.
+#[cfg(all(feature = "local_fs", target_os = "linux"))]
+fn shared_memory_object(name: &str, bytes: &[u8]) {
+    use std::io::Write as _;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    use nix::fcntl::OFlag;
+    use nix::sys::mman::shm_open;
+    use nix::sys::stat::Mode;
+
+    let fd = shm_open(
+        name,
+        OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_RDWR,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )
+    .expect("create shared memory object");
+    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    file.write_all(bytes).expect("fill shared memory object");
+}
+
+#[cfg(all(feature = "local_fs", target_os = "linux"))]
+fn shared_memory_object_exists(name: &str) -> bool {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    use nix::fcntl::OFlag;
+    use nix::sys::mman::shm_open;
+    use nix::sys::stat::Mode;
+
+    shm_open(name, OFlag::O_RDONLY, Mode::empty())
+        .map(|fd| drop(unsafe { OwnedFd::from_raw_fd(fd) }))
+        .is_ok()
+}
+
+#[cfg(all(feature = "local_fs", target_os = "linux"))]
+#[test]
+fn shared_memory_images_are_read_once() {
+    let name = format!("/warp-kitty-test-read-{}", std::process::id());
+    let pixels = [255, 0, 0, 255, 0, 0, 255, 255];
+    shared_memory_object(&name, &pixels);
+    let encoded_name = base64::engine::general_purpose::STANDARD.encode(name.as_bytes());
+
+    let result = action(&format!("a=t,q=2,f=32,s=2,v=1,t=s,i=21;{encoded_name}"));
+    let Ok(KittyAction::StoreOnly(store)) = result else {
+        panic!("expected StoreOnly, got {result:?}");
+    };
+    assert!(store.image.data.ends_with(&pixels));
+    assert!(!shared_memory_object_exists(&name));
+}
+
+#[cfg(all(feature = "local_fs", target_os = "linux"))]
+#[test]
+fn shared_memory_images_of_impossible_size_are_refused() {
+    let name = format!("/warp-kitty-test-huge-{}", std::process::id());
+    shared_memory_object(&name, &[0; 8]);
+    let encoded_name = base64::engine::general_purpose::STANDARD.encode(name.as_bytes());
+
+    // 65535 x 65535 RGBA would be 16 GiB: refused before anything is mapped.
+    let result = action(&format!(
+        "a=t,q=2,f=32,s=65535,v=65535,t=s,i=22;{encoded_name}"
+    ));
+    assert!(matches!(
+        result,
+        Err(KittyError::InvalidKittyAction(
+            InvalidKittyAction::InvalidKittyPayload(InvalidKittyPayload::ShmError(
+                ShmError::InvalidObjectSize
+            ))
+        ))
+    ));
+    assert!(!shared_memory_object_exists(&name));
 }

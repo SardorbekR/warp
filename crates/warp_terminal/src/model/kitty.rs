@@ -847,7 +847,7 @@ pub fn parse_kitty_chunk(chunk: Vec<u8>) -> KittyChunk {
     }
 }
 
-/// The largest file a kitty image may be read from.
+/// The largest file or shared memory object a kitty image may be read from.
 #[cfg(feature = "local_fs")]
 const MAX_KITTY_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -928,6 +928,8 @@ fn read_shared_memory(
     control_data: KittyControlData,
     decoded_payload: Vec<u8>,
 ) -> Result<Vec<u8>, InvalidKittyPayload> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
     use nix::sys::mman::{shm_open, shm_unlink};
 
     let path = match str::from_utf8(&decoded_payload[..]) {
@@ -940,7 +942,8 @@ fn read_shared_memory(
         nix::fcntl::OFlag::O_RDONLY,
         nix::sys::stat::Mode::empty(),
     ) {
-        Ok(fd) => fd,
+        // Owned, so the descriptor is closed however this returns.
+        Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
         Err(err) => {
             return Err(InvalidKittyPayload::ShmError(ShmError::ObjectOpenError(
                 err.to_string(),
@@ -949,16 +952,23 @@ fn read_shared_memory(
     };
 
     let bytes_per_pixel = match control_data.pixel_data_format {
-        KittyPixelDataFormat::Rgb24Bit => Some(3),
-        KittyPixelDataFormat::Rgba32Bit => Some(4),
+        KittyPixelDataFormat::Rgb24Bit => Some(3_u32),
+        KittyPixelDataFormat::Rgba32Bit => Some(4_u32),
         KittyPixelDataFormat::Png => None,
     };
 
-    let size = bytes_per_pixel.map(|bytes_per_pixel| {
-        (bytes_per_pixel * control_data.width * control_data.height) as usize
-    });
+    // Checked: a program can claim any width and height.
+    let size = match bytes_per_pixel {
+        Some(bytes_per_pixel) => u64::from(bytes_per_pixel)
+            .checked_mul(u64::from(control_data.width))
+            .and_then(|size| size.checked_mul(u64::from(control_data.height)))
+            .and_then(|size| usize::try_from(size).ok())
+            .map(Some)
+            .ok_or(InvalidKittyPayload::ShmError(ShmError::InvalidObjectSize)),
+        None => Ok(None),
+    };
 
-    let data = read_from_shared_memory_fd(fd, size);
+    let data = size.and_then(|size| read_from_shared_memory_fd(fd.as_raw_fd(), size));
 
     if let Err(err) = shm_unlink(path) {
         log::warn!("Failed to unlink kitty shm file (path = {path}): {err:?}");
@@ -974,7 +984,7 @@ fn read_from_shared_memory_fd(
 ) -> Result<Vec<u8>, InvalidKittyPayload> {
     use std::num::NonZero;
 
-    use nix::sys::mman::{MapFlags, ProtFlags, mmap};
+    use nix::sys::mman::{MapFlags, ProtFlags, mmap, munmap};
     use nix::sys::stat::fstat;
 
     let file_size = match fstat(fd) {
@@ -991,6 +1001,9 @@ fn read_from_shared_memory_fd(
     };
 
     let size = size.unwrap_or(file_size);
+    if size as u64 > MAX_KITTY_FILE_BYTES {
+        return Err(InvalidKittyPayload::ShmError(ShmError::InvalidObjectSize));
+    }
 
     if file_size < size {
         return Err(InvalidKittyPayload::ShmError(ShmError::ObjectTooSmall {
@@ -1020,6 +1033,10 @@ fn read_from_shared_memory_fd(
 
     let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, size.into()) };
     let data = slice.to_vec();
+    // The copy is all that is kept: unmap, or every image would stay mapped for good.
+    if let Err(err) = unsafe { munmap(ptr, size.into()) } {
+        log::warn!("Failed to unmap kitty shm object: {err:?}");
+    }
 
     Ok(data)
 }
@@ -1085,7 +1102,9 @@ pub fn decode_for_placeholder(mut image: KittyImage) -> Result<KittyImage, Kitty
         .map_err(|err| KittyPngError::InvalidBytes(err.to_string()))?;
     let (width, height) = (decoded.width(), decoded.height());
     if width == 0 || height == 0 {
-        return Err(KittyPngError::InvalidBytes("Image has no pixels.".to_string()));
+        return Err(KittyPngError::InvalidBytes(
+            "Image has no pixels.".to_string(),
+        ));
     }
     let decoded = if width.max(height) > MAX_PLACEHOLDER_IMAGE_SIDE {
         decoded.thumbnail(MAX_PLACEHOLDER_IMAGE_SIDE, MAX_PLACEHOLDER_IMAGE_SIDE)

@@ -182,7 +182,10 @@ fn the_third_diacritic_gives_the_high_byte_of_the_id() {
     // The spec's example: id 33554474 = 42 + (2 << 24).
     let fg = Color::Indexed(42);
     let rows = vec![
-        vec![placeholder(fg, &[D0, D0, D2]), placeholder(fg, &[D0, D1, D2])],
+        vec![
+            placeholder(fg, &[D0, D0, D2]),
+            placeholder(fg, &[D0, D1, D2]),
+        ],
         vec![placeholder(fg, &[D1, D0, D2]), placeholder(fg, &[D1, D1])],
     ];
     let tiles = resolve_tiles(&read_grid(&rows));
@@ -251,10 +254,7 @@ fn two_images_side_by_side_are_two_tiles() {
 #[test]
 fn a_cell_that_skips_a_column_starts_a_new_run() {
     let fg = rgb_id(9);
-    let rows = vec![vec![
-        placeholder(fg, &[D0, D0]),
-        placeholder(fg, &[D0, D2]),
-    ]];
+    let rows = vec![vec![placeholder(fg, &[D0, D0]), placeholder(fg, &[D0, D2])]];
     let tiles = resolve_tiles(&read_grid(&rows));
     assert_eq!(
         tiles
@@ -321,8 +321,14 @@ fn a_wide_image_fills_the_width_and_is_centered_vertically() {
         vec2f(5., 7.),
     )
     .expect("visible");
-    assert_rect_near(geometry.image_rect, RectF::new(vec2f(35., 72.), vec2f(120., 30.)));
-    assert_rect_near(geometry.clip_rect, RectF::new(vec2f(35., 47.), vec2f(120., 80.)));
+    assert_rect_near(
+        geometry.image_rect,
+        RectF::new(vec2f(35., 72.), vec2f(120., 30.)),
+    );
+    assert_rect_near(
+        geometry.clip_rect,
+        RectF::new(vec2f(35., 47.), vec2f(120., 80.)),
+    );
 }
 
 #[test]
@@ -335,7 +341,10 @@ fn a_tall_image_fills_the_height_and_is_centered_horizontally() {
         Vector2F::zero(),
     )
     .expect("visible");
-    assert_rect_near(geometry.image_rect, RectF::new(vec2f(50., 0.), vec2f(20., 80.)));
+    assert_rect_near(
+        geometry.image_rect,
+        RectF::new(vec2f(50., 0.), vec2f(20., 80.)),
+    );
 }
 
 #[test]
@@ -353,8 +362,14 @@ fn a_tile_of_the_lower_rows_places_the_box_above_it() {
         Vector2F::zero(),
     )
     .expect("visible");
-    assert_rect_near(geometry.image_rect, RectF::new(vec2f(0., 160.), vec2f(120., 80.)));
-    assert_rect_near(geometry.clip_rect, RectF::new(vec2f(0., 200.), vec2f(120., 40.)));
+    assert_rect_near(
+        geometry.image_rect,
+        RectF::new(vec2f(0., 160.), vec2f(120., 80.)),
+    );
+    assert_rect_near(
+        geometry.clip_rect,
+        RectF::new(vec2f(0., 200.), vec2f(120., 40.)),
+    );
 }
 
 #[test]
@@ -384,14 +399,23 @@ fn a_placement_without_a_size_uses_the_images_own_size() {
         Vector2F::zero(),
     )
     .expect("visible");
-    assert_rect_near(geometry.image_rect, RectF::new(vec2f(0., 2.), vec2f(30., 36.)));
+    assert_rect_near(
+        geometry.image_rect,
+        RectF::new(vec2f(0., 2.), vec2f(30., 36.)),
+    );
 }
 
 #[test]
 fn an_empty_image_or_cell_draws_nothing() {
     let tile = full_tile(0, 0, 2, 2);
     assert_eq!(
-        tile_geometry(&tile, vec2f(0., 10.), &placement(2, 2), cell_size(), Vector2F::zero()),
+        tile_geometry(
+            &tile,
+            vec2f(0., 10.),
+            &placement(2, 2),
+            cell_size(),
+            Vector2F::zero()
+        ),
         None
     );
     assert_eq!(
@@ -410,7 +434,7 @@ fn an_empty_image_or_cell_draws_nothing() {
 fn looks_up_the_image_of_a_cell_using_the_cells_to_its_left() {
     // The id's high byte is only on the first cell; the others inherit it.
     let fg = Color::Indexed(42);
-    let row = vec![
+    let row = [
         Cell::default(),
         placeholder(fg, &[D0, D0, D2]),
         placeholder(fg, &[]),
@@ -425,7 +449,7 @@ fn looks_up_the_image_of_a_cell_using_the_cells_to_its_left() {
 
 #[test]
 fn looks_up_the_right_image_when_two_sit_side_by_side() {
-    let row = vec![
+    let row = [
         placeholder(rgb_id(7), &[D0, D0]),
         placeholder(rgb_id(7), &[D0, D1]),
         placeholder(rgb_id(9), &[D0, D0]),
@@ -440,14 +464,16 @@ fn looks_up_the_right_image_when_two_sit_side_by_side() {
 #[test]
 fn a_lookup_in_a_very_long_run_reads_a_bounded_number_of_cells() {
     // Every cell names its own column, so the bound does not change the answer.
-    let row: Vec<Cell> = (0..2000)
-        .map(|_| placeholder(rgb_id(5), &[D0]))
-        .collect();
+    let row: Vec<Cell> = (0..2000).map(|_| placeholder(rgb_id(5), &[D0])).collect();
     let reads = std::cell::Cell::new(0usize);
     let cell_at = |col: usize| {
         reads.set(reads.get() + 1);
         row.get(col)
     };
     assert_eq!(image_id_at(1999, cell_at), Some(5));
-    assert!(reads.get() <= MAX_LOOKUP_CELLS + 1, "read {} cells", reads.get());
+    assert!(
+        reads.get() <= MAX_LOOKUP_CELLS + 1,
+        "read {} cells",
+        reads.get()
+    );
 }

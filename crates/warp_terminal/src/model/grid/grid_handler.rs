@@ -50,10 +50,12 @@ use crate::model::grid::{
     RespectDisplayedOutput,
 };
 use crate::model::image_map::ImageMap;
-use crate::model::kitty_placeholder;
 use crate::model::index::{Direction, IndexRange, Point, VisibleRow};
 use crate::model::secrets::{ObfuscateSecrets, RespectObfuscatedSecrets, SecretMap};
-use crate::model::{KeyboardModes, KeyboardModesApplyBehavior, RangeInModel, Secret, SecretHandle};
+use crate::model::{
+    KeyboardModes, KeyboardModesApplyBehavior, RangeInModel, Secret, SecretHandle,
+    kitty_placeholder,
+};
 use crate::util::extensions::TrimStringExt;
 
 /// Used to match equal brackets, when performing a bracket-pair selection.
