@@ -327,6 +327,25 @@ where
         Ok(())
     }
 
+    fn release_expired_held_text(&self, state: &mut State) {
+        if state
+            .parser
+            .held_text_remaining_timeout()
+            .is_some_and(|remaining| remaining.is_zero())
+        {
+            let mut terminal_response_sequences = Vec::new();
+            state
+                .parser
+                .release_held_text(&mut *self.terminal.lock(), &mut terminal_response_sequences);
+            if !terminal_response_sequences.is_empty() {
+                state
+                    .write_list
+                    .push_back(Cow::Owned(terminal_response_sequences));
+            }
+            self.event_listener.send_wakeup_event();
+        }
+    }
+
     /// Runs the event loop on its own thread until the shell exits or a shutdown is requested.
     /// The thread yields the loop's message receiver so the same channel can feed a replacement
     /// event loop.
@@ -411,23 +430,7 @@ where
                         }
                     }
 
-                    if state
-                        .parser
-                        .held_text_remaining_timeout()
-                        .is_some_and(|remaining| remaining.is_zero())
-                    {
-                        let mut terminal_response_sequences = Vec::new();
-                        state.parser.release_held_text(
-                            &mut *self.terminal.lock(),
-                            &mut terminal_response_sequences,
-                        );
-                        if !terminal_response_sequences.is_empty() {
-                            state
-                                .write_list
-                                .push_back(Cow::Owned(terminal_response_sequences));
-                        }
-                        self.event_listener.send_wakeup_event();
-                    }
+                    self.release_expired_held_text(&mut state);
 
                     for event in events.iter() {
                         match event.token() {
@@ -500,6 +503,8 @@ where
                     // or new data to write), go back to the start of the event
                     // loop.
                     while can_read || (state.needs_write() && can_write) {
+                        self.release_expired_held_text(&mut state);
+
                         if can_read {
                             match self.pty_read(&mut state, &mut buf, &mut can_read) {
                                 Ok(_) => {}
@@ -534,24 +539,22 @@ where
                 let _ = self.poll.registry().deregister(&mut self.rx);
                 let _ = self.pty.deregister(&self.poll);
 
-                // Terminate the PTY process, if it's not the initiator of the shutdown.
-                if !child_exited {
-                    let res = self.pty.kill();
-                    if let Err(err) = res {
-                        log::warn!("Failed to kill PTY process: {err:#}");
-                    }
-                }
                 if !child_exited {
                     let mut terminal = self.terminal.lock();
                     let drew_held_text = state
                         .parser
                         .release_held_text(&mut *terminal, &mut io::sink());
-                    if !replacing_shell {
-                        terminal.exit(ExitReason::PtyDisconnected);
-                    }
                     drop(terminal);
                     if drew_held_text {
                         self.event_listener.send_wakeup_event();
+                    }
+
+                    if let Err(err) = self.pty.kill() {
+                        log::warn!("Failed to kill PTY process: {err:#}");
+                    }
+
+                    if !replacing_shell {
+                        self.terminal.lock().exit(ExitReason::PtyDisconnected);
                     }
                 }
                 self.rx

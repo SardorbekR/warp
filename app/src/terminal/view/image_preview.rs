@@ -12,11 +12,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context as _, anyhow};
 use bytes::Bytes;
+#[cfg(target_os = "macos")]
+use command::blocking::Command;
 use warpui::assets::asset_cache::{
     AssetCache, AssetSource, AssetState, AsyncAssetId, AsyncAssetType,
 };
@@ -665,10 +669,13 @@ impl TerminalView {
     pub(super) fn open_image_in_preview(&mut self, path: &Path, ctx: &mut ViewContext<Self>) {
         #[cfg(target_os = "macos")]
         {
-            let opened = std::process::Command::new("/usr/bin/open")
+            let opened = Command::new("/usr/bin/open")
                 .arg("-a")
                 .arg("Preview")
                 .arg(path)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
                 .spawn();
             match opened {
                 Ok(mut child) => {

@@ -1,3 +1,7 @@
+use std::sync::OnceLock;
+
+#[cfg(target_os = "macos")]
+use warp_core::macos::get_bundle_version;
 use warpui::assets::asset_cache::AssetSource;
 use warpui::elements::{
     Align, CacheOption, ConstrainedBox, Container, CrossAxisAlignment, Element, Flex, Image,
@@ -15,6 +19,22 @@ use crate::appearance::Appearance;
 use crate::channel::ChannelState;
 use crate::themes::theme::ColorScheme;
 use crate::workspace::WorkspaceAction;
+
+fn about_version_label() -> &'static str {
+    let Some(version) = option_env!("WARPOSS_VERSION") else {
+        return ChannelState::app_version().unwrap_or("v#.##.###");
+    };
+
+    static LABEL: OnceLock<String> = OnceLock::new();
+    LABEL.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        if let Some(build) = get_bundle_version() {
+            return format!("WarpOss {version} (build {build})");
+        }
+
+        format!("WarpOss {version}")
+    })
+}
 
 pub struct AboutPageView {
     page: PageType<Self>,
@@ -72,7 +92,7 @@ impl SettingsWidget for AboutPageWidget {
             "bundled/svg/warp-logo-with-dark-title.svg"
         };
 
-        let version = ChannelState::app_version().unwrap_or("v#.##.###");
+        let version = about_version_label();
 
         let version_text = ui_builder
             .span(version.to_string())

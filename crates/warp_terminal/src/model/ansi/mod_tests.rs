@@ -1663,7 +1663,7 @@ fn parse_with(mut processor: Processor, bytes: &[u8]) -> MockHandler {
 }
 
 #[test]
-fn cut_cli_agent_notification_is_rejoined_instead_of_printed() {
+fn cut_cli_agent_notification_tail_is_kept_off_screen() {
     let session_id = "0396db27-25b6-4f35-9657-fdea0abef86b";
     for cwd in [
         "/Users/dev/Projects/Lucid Notes",
@@ -1696,7 +1696,7 @@ fn cut_cli_agent_notification_is_rejoined_instead_of_printed() {
             .iter()
             .map(|(_, body)| body)
             .collect();
-        assert_eq!(bodies, [&earlier, &cut_one], "cwd {cwd}");
+        assert_eq!(bodies, [&earlier], "cwd {cwd}");
         assert_eq!(handler.printed, FRAME_TEXT, "cwd {cwd}");
         assert_eq!(handler.bells, 0, "cwd {cwd}");
 
@@ -1709,7 +1709,42 @@ fn cut_cli_agent_notification_is_rejoined_instead_of_printed() {
 }
 
 #[test]
-fn newer_notification_retires_a_cut_one_awaiting_its_rest() {
+fn tail_cut_by_another_notification_is_kept_off_screen() {
+    let session_id = "84733d90-f0d3-4a2a-bc77-7a7ba8ebed73";
+    let cwd = "/Users/dev/Projects/Lucid Notes/.worktrees/agent-status";
+    let tool_complete = |tool_name| {
+        format!(
+            r#"{{"v":1,"agent":"codex","event":"tool_complete","tool_name":"{tool_name}","session_id":"{session_id}","cwd":"{cwd}","project":"Lucid Notes"}}"#
+        )
+    };
+    let earlier = tool_complete("exec_command");
+    let cut_one = tool_complete("write_stdin");
+    let interrupting = tool_complete("apply_patch");
+    let cut = cut_one.find(".worktrees").unwrap();
+    let (head, tail) = cut_one.as_bytes().split_at(cut);
+    let bytes = [
+        cli_agent_osc(&earlier).as_slice(),
+        CLI_AGENT_OSC_START,
+        head,
+        cli_agent_osc(&interrupting).as_slice(),
+        tail,
+        b"\x07",
+    ]
+    .concat();
+
+    let handler = parse_with(Processor::with_split_notification_recovery(), &bytes);
+    let bodies: Vec<_> = handler
+        .pluggable_notifications
+        .iter()
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(bodies, [&earlier, &interrupting]);
+    assert_eq!(handler.printed, "");
+    assert_eq!(handler.bells, 0);
+}
+
+#[test]
+fn punctuation_only_tail_is_printed_and_nothing_is_replayed() {
     let (session_id, cwd) = ("s1", "/Users/dev/Projects/app");
     let earlier = claude_notification(
         r#""event":"tool_complete","tool_name":"Bash""#,
@@ -1717,7 +1752,7 @@ fn newer_notification_retires_a_cut_one_awaiting_its_rest() {
         cwd,
     );
     let stop = claude_notification(r#""event":"stop""#, session_id, cwd);
-    // Over the recovery size cap, which must not keep the older cut notification alive.
+    // Keep the newer prompt outside the recovery size cap.
     let query = "x".repeat(9 * 1024);
     let prompt = claude_notification(
         &format!(r#""event":"prompt_submit","query":"{query}""#),
