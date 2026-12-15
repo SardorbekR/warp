@@ -2409,3 +2409,80 @@ fn cloud_mode_setup_phase_ended_does_not_emit_when_not_sharing() {
     let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     assert!(events.is_empty());
 }
+
+/// A 4 x 2 PNG, base64.
+const KITTY_TEST_PNG_4X2: &str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAYAAAB/qH1jAAAAEklEQVR4nGP4z8DwHxkzoAsAAA8hD/EEN8afAAAAAElFTkSuQmCC";
+
+fn kitty_virtual_placements(
+    terminal: &TerminalModel,
+    image_id: u32,
+) -> Option<Vec<crate::terminal::model::kitty::KittyVirtualPlacement>> {
+    match terminal.image_id_to_metadata.get(&image_id) {
+        Some(StoredImageMetadata::Kitty(metadata)) => Some(metadata.virtual_placements.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn kitty_unicode_placeholders_keep_a_virtual_placement_and_follow_deletes() {
+    use crate::terminal::model::kitty::KittyVirtualPlacement;
+    use crate::terminal::model::kitty_placeholder::{PLACEHOLDER_CHAR, PlaceholderCell};
+
+    let _kitty_images = FeatureFlag::KittyImages.override_enabled(true);
+    let mut terminal = TerminalModel::mock(None, None);
+    terminal.start_command_execution();
+    terminal.enter_alt_screen(true);
+
+    // What Claude Code sends: transmit + virtual placement, then placeholder text in the image's
+    // color (2896455 = 44;50;71), row 0, columns 0 and 1.
+    let id = 2_896_455;
+    terminal.process_bytes(
+        format!("\x1b_Ga=T,U=1,q=2,f=100,i={id},c=12,r=4,p=1;{KITTY_TEST_PNG_4X2}\x1b\\")
+            .as_str(),
+    );
+    assert_eq!(
+        kitty_virtual_placements(&terminal, id),
+        Some(vec![KittyVirtualPlacement {
+            placement_id: 1,
+            cols: 12,
+            rows: 4
+        }])
+    );
+
+    terminal.process_bytes(
+        "\x1b[H\x1b[38;2;44;50;71m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[39m",
+    );
+    let grid = terminal.alt_screen.grid_handler();
+    let row = grid.row(0).expect("first row");
+    let cells: Vec<_> = (0..2)
+        .map(|col| PlaceholderCell::from_cell(&row[col], 0, col).expect("placeholder"))
+        .collect();
+    assert!(row[0].c == PLACEHOLDER_CHAR && row[1].c == PLACEHOLDER_CHAR);
+    assert_eq!(
+        cells
+            .iter()
+            .map(|cell| (cell.id_low, cell.image_row, cell.image_col))
+            .collect::<Vec<_>>(),
+        vec![(id, Some(0), Some(0)), (id, Some(0), Some(1))]
+    );
+
+    // A put with U=1 resizes the box.
+    terminal.process_bytes(format!("\x1b_Ga=p,U=1,q=2,i={id},c=6,r=2,p=1\x1b\\").as_str());
+    let resized = KittyVirtualPlacement {
+        placement_id: 1,
+        cols: 6,
+        rows: 2,
+    };
+    assert_eq!(kitty_virtual_placements(&terminal, id), Some(vec![resized]));
+
+    // Deleting what is on screen never touches virtual placements.
+    terminal.process_bytes("\x1b_Ga=d,d=a,q=2\x1b\\");
+    terminal.process_bytes("\x1b_Ga=d,d=A,q=2\x1b\\");
+    assert_eq!(kitty_virtual_placements(&terminal, id), Some(vec![resized]));
+
+    // d=i deletes the image's placements but keeps the image; d=I frees it.
+    terminal.process_bytes(format!("\x1b_Ga=d,d=i,i={id},q=2\x1b\\").as_str());
+    assert_eq!(kitty_virtual_placements(&terminal, id), Some(vec![]));
+    terminal.process_bytes(format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\").as_str());
+    assert_eq!(kitty_virtual_placements(&terminal, id), None);
+}

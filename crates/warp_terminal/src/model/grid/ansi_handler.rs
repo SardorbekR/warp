@@ -2018,6 +2018,42 @@ impl GridHandler {
                     }
                 });
             }
+            KittyAction::StoreAndPlaceVirtual(action) => {
+                // A virtual placement has no position on the grid: placeholder cells (U+10EEEE)
+                // that the program prints show the image, and the renderer draws them.
+                let metadata = match metadata.get(&action.image_id) {
+                    Some(StoredImageMetadata::Kitty(metadata)) => metadata,
+                    Some(_) | None => {
+                        return Err(StorageError::UnknownId {
+                            id: action.image_id,
+                        }
+                        .into());
+                    }
+                };
+
+                if metadata.image_size.x() == 0.0 || metadata.image_size.y() == 0.0 {
+                    return Ok(());
+                }
+
+                self.ansi_handler_state
+                    .event_proxy
+                    .send_terminal_event(Event::ImageReceived {
+                        image_id: action.image_id,
+                        image_data: action.image.data,
+                        image_protocol: ImageProtocol::Kitty,
+                    });
+            }
+            KittyAction::PlaceVirtual(action) => {
+                if !matches!(
+                    metadata.get(&action.image_id),
+                    Some(StoredImageMetadata::Kitty(_))
+                ) {
+                    return Err(StorageError::UnknownId {
+                        id: action.image_id,
+                    }
+                    .into());
+                }
+            }
             KittyAction::QuerySupport(_) => {}
             KittyAction::Delete { .. } => {}
         }

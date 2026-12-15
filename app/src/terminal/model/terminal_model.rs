@@ -3652,6 +3652,20 @@ impl ansi::Handler for TerminalModel {
                         );
                     }
                     KittyAction::DisplayStoredImage(_) => {}
+                    KittyAction::StoreAndPlaceVirtual(action) => {
+                        // The image's metadata already lists the virtual placement.
+                        self.image_id_to_metadata.insert(
+                            action.image_id,
+                            StoredImageMetadata::Kitty(action.image.metadata.clone()),
+                        );
+                    }
+                    KittyAction::PlaceVirtual(action) => {
+                        if let Some(StoredImageMetadata::Kitty(metadata)) =
+                            self.image_id_to_metadata.get_mut(&action.image_id)
+                        {
+                            metadata.upsert_virtual_placement(action.placement);
+                        }
+                    }
                     KittyAction::QuerySupport(_) => {}
                     KittyAction::Delete {
                         delete_placements_only,
@@ -3659,7 +3673,15 @@ impl ansi::Handler for TerminalModel {
                     } => match deletion_type {
                         DeletionType::DeleteAll => {
                             if !delete_placements_only {
-                                self.image_id_to_metadata.clear();
+                                // `d=A` frees images shown on screen. Per the kitty spec it never
+                                // touches virtual placements, so images that have one stay.
+                                self.image_id_to_metadata.retain(|_, metadata| {
+                                    matches!(
+                                        metadata,
+                                        StoredImageMetadata::Kitty(metadata)
+                                            if !metadata.virtual_placements.is_empty()
+                                    )
+                                });
                             }
 
                             if self.alt_screen_active {
@@ -3673,6 +3695,11 @@ impl ansi::Handler for TerminalModel {
                         DeletionType::DeleteById(delete_by_id) => {
                             if !delete_placements_only {
                                 self.image_id_to_metadata.remove(&delete_by_id.image_id);
+                            } else if let Some(StoredImageMetadata::Kitty(metadata)) =
+                                self.image_id_to_metadata.get_mut(&delete_by_id.image_id)
+                            {
+                                // `d=i` also deletes the image's virtual placements.
+                                metadata.remove_virtual_placements(delete_by_id.placement_id);
                             }
 
                             if self.alt_screen_active {

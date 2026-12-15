@@ -327,6 +327,11 @@ fn build_host_shell_command(
     builder.env("TERM_PROGRAM", "WarpTerminal");
     // Advertise 24-bit color support.
     builder.env("COLORTERM", "truecolor");
+    // WarpOss: Claude Code draws images only in terminals it recognizes by name. WarpOss shows
+    // kitty images through Unicode placeholders, which is what this documented switch makes
+    // Claude Code use. Set here only, so it reaches programs in WarpOss tabs and nowhere else;
+    // a shell startup file can still unset it (for example around tmux without passthrough).
+    builder.env("CLAUDE_CODE_FORCE_TERMINAL_IMAGES", "1");
 
     // Prevent child processes from inheriting startup notification env.
     // See: https://specifications.freedesktop.org/startup-notification-spec/startup-notification-latest.txt

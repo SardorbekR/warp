@@ -23,6 +23,11 @@ pub enum KittyAction {
     StoreOnly(StoreOnly),
     StoreAndDisplay(StoreAndDisplay),
     DisplayStoredImage(DisplayStoredImage),
+    /// `a=T,U=1`: store an image and give it a virtual placement, which is drawn
+    /// wherever the screen holds Unicode placeholder cells (U+10EEEE) for it.
+    StoreAndPlaceVirtual(StoreAndPlaceVirtual),
+    /// `a=p,U=1`: give an image that is already stored a virtual placement.
+    PlaceVirtual(PlaceVirtual),
     QuerySupport(QuerySupport),
     Delete {
         delete_placements_only: bool,
@@ -50,6 +55,34 @@ pub struct DisplayStoredImage {
     pub image_id: u32,
     pub placement_id: u32,
 }
+
+#[derive(Debug, Default, Clone)]
+pub struct StoreAndPlaceVirtual {
+    /// The image, whose metadata already lists `placement` as its virtual placement.
+    pub image: KittyImage,
+    pub image_id: u32,
+    pub placement: KittyVirtualPlacement,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PlaceVirtual {
+    pub image_id: u32,
+    pub placement: KittyVirtualPlacement,
+}
+
+/// A virtual placement of a kitty image: the box of `cols` x `rows` cells that the image is fit
+/// into (keeping its aspect ratio, centered) when Unicode placeholder cells display it.
+/// A size of 0 means "work it out from the image's own size", as kitty does.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct KittyVirtualPlacement {
+    pub placement_id: u32,
+    pub cols: u32,
+    pub rows: u32,
+}
+
+/// The most virtual placements kept for one image. Clients use one (Claude Code uses `p=1`);
+/// the cap only stops a misbehaving program from growing the list without bound.
+const MAX_VIRTUAL_PLACEMENTS_PER_IMAGE: usize = 16;
 
 #[derive(Debug, Default, Clone)]
 pub struct QuerySupport {
@@ -320,7 +353,28 @@ impl TryFrom<KittyMessage> for KittyAction {
             }
             KittyPlacementAction::StoreAndDisplay => {
                 if message.control_data.unicode_placeholder {
-                    return Err(InvalidControlData::UnicodePlaceholderUnsupported.into());
+                    // Placeholder cells name the image by its id, so the client must choose it.
+                    let Some(image_id) = message.control_data.image_id else {
+                        return Err(InvalidControlData::IdMissing.into());
+                    };
+                    let placement = KittyVirtualPlacement {
+                        placement_id: message.control_data.placement_id.unwrap_or(0),
+                        cols: message.control_data.cols.unwrap_or(0),
+                        rows: message.control_data.rows.unwrap_or(0),
+                    };
+                    let mut image = KittyImage::try_from(message)?;
+                    if image.metadata.pixel_data_format == KittyPixelDataFormat::Png {
+                        image = set_kitty_png_size(image)?;
+                    } else {
+                        image = set_kitty_rgb_headers(image)?;
+                    }
+                    image.metadata.virtual_placements = vec![placement];
+
+                    return Ok(KittyAction::StoreAndPlaceVirtual(StoreAndPlaceVirtual {
+                        image,
+                        image_id,
+                        placement,
+                    }));
                 }
 
                 let mut action = StoreAndDisplay {
@@ -350,14 +404,21 @@ impl TryFrom<KittyMessage> for KittyAction {
                 Ok(KittyAction::StoreAndDisplay(action))
             }
             KittyPlacementAction::DisplayStoredImage => {
-                if message.control_data.unicode_placeholder {
-                    return Err(InvalidControlData::UnicodePlaceholderUnsupported.into());
-                }
-
                 let id = match message.control_data.image_id {
                     Some(id) => id,
                     None => return Err(InvalidControlData::IdMissing.into()),
                 };
+
+                if message.control_data.unicode_placeholder {
+                    return Ok(KittyAction::PlaceVirtual(PlaceVirtual {
+                        image_id: id,
+                        placement: KittyVirtualPlacement {
+                            placement_id: message.control_data.placement_id.unwrap_or(0),
+                            cols: message.control_data.cols.unwrap_or(0),
+                            rows: message.control_data.rows.unwrap_or(0),
+                        },
+                    }));
+                }
 
                 Ok(KittyAction::DisplayStoredImage(DisplayStoredImage {
                     image_id: id,
@@ -421,6 +482,47 @@ pub struct KittyImageMetadata {
     pub pixel_data_format: KittyPixelDataFormat,
     pub transmission_medium: KittyTransmissionMedium,
     pub image_size: Vector2F,
+    /// Virtual placements (`U=1`) of this image, oldest first.
+    pub virtual_placements: Vec<KittyVirtualPlacement>,
+}
+
+impl KittyImageMetadata {
+    /// Adds a virtual placement, replacing one with the same placement id.
+    pub fn upsert_virtual_placement(&mut self, placement: KittyVirtualPlacement) {
+        if let Some(existing) = self
+            .virtual_placements
+            .iter_mut()
+            .find(|existing| existing.placement_id == placement.placement_id)
+        {
+            *existing = placement;
+            return;
+        }
+        if self.virtual_placements.len() >= MAX_VIRTUAL_PLACEMENTS_PER_IMAGE {
+            self.virtual_placements.remove(0);
+        }
+        self.virtual_placements.push(placement);
+    }
+
+    /// Removes the virtual placement with this id, or all of them when `placement_id` is None.
+    pub fn remove_virtual_placements(&mut self, placement_id: Option<u32>) {
+        match placement_id {
+            Some(placement_id) => self
+                .virtual_placements
+                .retain(|placement| placement.placement_id != placement_id),
+            None => self.virtual_placements.clear(),
+        }
+    }
+
+    /// The virtual placement that placeholder cells with this placement id use. Placement id 0
+    /// means "any", and like kitty we then take the first one.
+    pub fn virtual_placement(&self, placement_id: u32) -> Option<&KittyVirtualPlacement> {
+        if placement_id == 0 {
+            return self.virtual_placements.first();
+        }
+        self.virtual_placements
+            .iter()
+            .find(|placement| placement.placement_id == placement_id)
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -476,6 +578,7 @@ impl From<KittyControlData> for KittyImageMetadata {
             pixel_data_format: control_data.pixel_data_format,
             image_size: Vector2F::new(control_data.width as f32, control_data.height as f32),
             transmission_medium: control_data.transmission_medium,
+            virtual_placements: Vec::new(),
         }
     }
 }
@@ -971,3 +1074,7 @@ pub fn create_kitty_ok_reply(image_id: u32) -> Vec<u8> {
 pub fn create_kitty_error_reply(image_id: u32, err: KittyError) -> Vec<u8> {
     create_kitty_reply(image_id, format!("{err:?}"))
 }
+
+#[cfg(test)]
+#[path = "kitty_tests.rs"]
+mod tests;

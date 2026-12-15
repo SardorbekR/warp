@@ -32,6 +32,7 @@ use super::model::char_or_str::CharOrStr;
 use super::model::grid::RespectDisplayedOutput;
 use super::model::grid::grid_handler::{ContainsPoint, GridHandler, Link};
 use super::model::image_map::{ImagePlacementData, StoredImageMetadata};
+use super::model::kitty_placeholder::{self, PlaceholderCell};
 use super::model::terminal_model::RangeInModel;
 use crate::settings::EnforceMinimumContrast;
 use crate::terminal::grid_size_util::calculate_grid_baseline_position;
@@ -544,6 +545,7 @@ fn render_grid_without_ligatures<'a>(
     // loop. When it does, we go back and draw it, likely over cells in previous loop iterations.
     let mut cell_decorations = Vec::new();
     let mut native_glyphs_to_render = Vec::new();
+    let mut kitty_placeholder_cells = Vec::new();
     let mut cached_background_color: Option<CachedBackgroundColor> = None;
 
     let mut prev_row = None;
@@ -713,6 +715,14 @@ fn render_grid_without_ligatures<'a>(
             }
             // Check if the current block match contains the point.
             let cell = &row[col];
+            let placeholder_blank;
+            let cell = if kitty_placeholder::is_placeholder_cell(cell) {
+                kitty_placeholder_cells.extend(PlaceholderCell::from_cell(cell, offset_row, col));
+                placeholder_blank = kitty_placeholder::blank_cell_for_placeholder(cell);
+                &placeholder_blank
+            } else {
+                cell
+            };
             let mut cell_type = CellType::default();
             let mut first_cell_in_link = false;
             let mut first_cell_in_secret = FirstCellInSecret::No;
@@ -886,6 +896,14 @@ fn render_grid_without_ligatures<'a>(
             .draw_rect_without_hit_recording(RectF::new(data.origin, data.size))
             .with_background(Fill::Solid(data.color));
     }
+    render_kitty_placeholder_images(
+        &kitty_placeholder_cells,
+        image_metadata,
+        cell_size,
+        grid_origin,
+        ctx,
+        app,
+    );
 }
 
 #[inline]
@@ -1053,6 +1071,7 @@ fn render_grid_with_ligatures<'a>(
     // loop. When it does, we go back and draw it, likely over cells in previous loop iterations.
     let mut cell_decorations = Vec::new();
     let mut native_glyphs_to_render = Vec::new();
+    let mut kitty_placeholder_cells = Vec::new();
     let mut cached_background_color: Option<CachedBackgroundColor> = None;
 
     let mut prev_row = None;
@@ -1180,6 +1199,14 @@ fn render_grid_with_ligatures<'a>(
 
         for col in 0..grid.columns() {
             let cell = &row[col];
+            let placeholder_blank;
+            let cell = if kitty_placeholder::is_placeholder_cell(cell) {
+                kitty_placeholder_cells.extend(PlaceholderCell::from_cell(cell, offset_row, col));
+                placeholder_blank = kitty_placeholder::blank_cell_for_placeholder(cell);
+                &placeholder_blank
+            } else {
+                cell
+            };
             let mut cell_type = CellType::default();
             let mut first_cell_in_link = false;
             let mut first_cell_in_secret = FirstCellInSecret::No;
@@ -1517,6 +1544,14 @@ fn render_grid_with_ligatures<'a>(
             .draw_rect_without_hit_recording(RectF::new(data.origin, data.size))
             .with_background(Fill::Solid(data.color));
     }
+    render_kitty_placeholder_images(
+        &kitty_placeholder_cells,
+        image_metadata,
+        cell_size,
+        grid_origin,
+        ctx,
+        app,
+    );
 }
 
 fn paint_line(
@@ -1848,6 +1883,79 @@ fn render_glyph_svg(
         }
     }
 }
+
+/// Draws the kitty images that Unicode placeholder cells (U+10EEEE) show. The cells themselves
+/// were drawn blank. Each rectangle of cells gets the part of its image that falls in it; see
+/// [`kitty_placeholder::tile_geometry`].
+fn render_kitty_placeholder_images(
+    cells: &[PlaceholderCell],
+    image_metadata: &HashMap<u32, StoredImageMetadata>,
+    cell_size: Vector2F,
+    grid_origin: Vector2F,
+    ctx: &mut PaintContext,
+    app: &AppContext,
+) {
+    if cells.is_empty() {
+        return;
+    }
+    let scale_factor = ctx.scene.scale_factor();
+    for tile in kitty_placeholder::resolve_tiles(cells) {
+        let Some(StoredImageMetadata::Kitty(metadata)) = image_metadata.get(&tile.image_id) else {
+            continue;
+        };
+        // Placement id 0: placeholder cells carry no placement id here, so use the first one.
+        let Some(placement) = metadata.virtual_placement(0) else {
+            continue;
+        };
+        let Some(geometry) = kitty_placeholder::tile_geometry(
+            &tile,
+            metadata.image_size,
+            placement,
+            cell_size,
+            grid_origin,
+        ) else {
+            continue;
+        };
+
+        let bounds = (geometry.image_rect.size() * scale_factor).to_i32();
+        if bounds.x() <= 0 || bounds.y() <= 0 {
+            continue;
+        }
+        let image = ImageCache::as_ref(app).image(
+            AssetSource::Raw {
+                id: tile.image_id.to_string(),
+            },
+            bounds,
+            FitType::Stretch,
+            AnimatedImageBehavior::FullAnimation,
+            CacheOption::BySize,
+            ctx.max_texture_dimension_2d,
+            AssetCache::as_ref(app),
+        );
+        // The image may still be on its way from the terminal model; the view repaints when
+        // it arrives.
+        let AssetState::Loaded { data } = image else {
+            continue;
+        };
+        let Image::Static(image) = data.as_ref() else {
+            continue;
+        };
+
+        ctx.scene
+            .start_layer(warpui::ClipBounds::BoundedByActiveLayerAnd(geometry.clip_rect));
+        ctx.scene.draw_image(
+            geometry.image_rect,
+            image.clone(),
+            1.,
+            CornerRadius::with_all(Radius::Pixels(KITTY_PLACEHOLDER_IMAGE_CORNER_RADIUS)),
+        );
+        ctx.scene.stop_layer();
+    }
+}
+
+/// Corner radius of images shown through kitty placeholders, so small thumbnails read as
+/// pictures rather than blocks of color.
+const KITTY_PLACEHOLDER_IMAGE_CORNER_RADIUS: f32 = 4.;
 
 #[allow(clippy::too_many_arguments)]
 fn render_image(
