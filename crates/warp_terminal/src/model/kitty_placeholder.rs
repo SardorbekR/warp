@@ -288,6 +288,33 @@ pub fn resolve_tiles(cells: &[PlaceholderCell]) -> Vec<PlaceholderTile> {
     tiles
 }
 
+/// The most cells to the left of a cell that [`image_id_at`] reads. Missing values are filled
+/// in from the left, so a lookup has to read back to where the run of placeholders starts; this
+/// bounds the work for one mouse move.
+pub const MAX_LOOKUP_CELLS: usize = MAX_TILES - 1;
+
+/// The image id that the placeholder cell at `col` of a row shows, or None if that cell is not
+/// a placeholder. `cell_at` gives the cell at a column of the row. Values the cell leaves out are
+/// filled in from the placeholder cells to its left, as when drawing.
+pub fn image_id_at<'a>(col: usize, cell_at: impl Fn(usize) -> Option<&'a Cell>) -> Option<u32> {
+    let read = |col: usize| cell_at(col).and_then(|cell| PlaceholderCell::from_cell(cell, 0, col));
+    let target = read(col)?;
+    let mut cells = vec![target];
+    let mut start = col;
+    while start > 0 && cells.len() <= MAX_LOOKUP_CELLS {
+        let Some(cell) = read(start - 1) else {
+            break;
+        };
+        cells.push(cell);
+        start -= 1;
+    }
+    cells.reverse();
+    resolve_tiles(&cells)
+        .last()
+        .filter(|tile| tile.col <= col && col < tile.col.saturating_add(tile.cols))
+        .map(|tile| tile.image_id)
+}
+
 /// Where to draw the image of one tile.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TileGeometry {

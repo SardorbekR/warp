@@ -165,3 +165,32 @@ fn evicts_oldest_versioned_local_file_assets_over_limit() {
         Some(AssetStateInternal::Loaded { .. })
     ));
 }
+
+#[test]
+fn forgetting_an_asset_drops_it_unless_it_is_still_loading() {
+    let handle = |path: &str| AssetHandle {
+        source: AssetSource::LocalFile {
+            path: path.to_string(),
+            content_version: None,
+        },
+        asset_type: TypeId::of::<String>(),
+    };
+    let (loaded, loading, missing) = (handle("loaded.png"), handle("loading.png"), handle("missing.png"));
+    let mut assets = HashMap::from([
+        (
+            loaded.clone(),
+            AssetStateInternal::Loaded {
+                data: Rc::new(String::new()) as Rc<dyn Any>,
+                timestamp: 1,
+                size_in_bytes: 4,
+            },
+        ),
+        (loading.clone(), AssetStateInternal::loading()),
+    ]);
+
+    assert!(AssetCache::forget_unless_loading(&mut assets, &loaded));
+    assert!(!assets.contains_key(&loaded));
+    assert!(!AssetCache::forget_unless_loading(&mut assets, &loading));
+    assert!(assets.contains_key(&loading));
+    assert!(!AssetCache::forget_unless_loading(&mut assets, &missing));
+}

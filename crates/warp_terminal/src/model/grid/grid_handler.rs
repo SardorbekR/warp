@@ -50,6 +50,7 @@ use crate::model::grid::{
     RespectDisplayedOutput,
 };
 use crate::model::image_map::ImageMap;
+use crate::model::kitty_placeholder;
 use crate::model::index::{Direction, IndexRange, Point, VisibleRow};
 use crate::model::secrets::{ObfuscateSecrets, RespectObfuscatedSecrets, SecretMap};
 use crate::model::{KeyboardModes, KeyboardModesApplyBehavior, RangeInModel, Secret, SecretHandle};
@@ -960,6 +961,14 @@ impl GridHandler {
             range: displayed_start..=displayed_end,
             is_empty: false,
         })
+    }
+
+    /// The id of the kitty image that a Unicode placeholder cell at `displayed_point` shows, if
+    /// the cell is one.
+    pub fn kitty_placeholder_image_id_at_point(&self, displayed_point: Point) -> Option<u32> {
+        let original_point = self.maybe_translate_point_from_displayed_to_original(displayed_point);
+        let grid_line = self.row(original_point.row)?;
+        kitty_placeholder::image_id_at(original_point.col, |col| grid_line.get(col))
     }
 
     /// Returns the URI of the OSC 8 hyperlink covering `displayed_point`, if

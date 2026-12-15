@@ -279,6 +279,32 @@ impl AssetCache {
         }
     }
 
+    /// Drops a loaded (or failed) asset and the image cache's rendered copies of it, so its
+    /// memory can be freed; the next [`Self::load_asset`] for `source` loads it again. An asset
+    /// that is still loading is kept, since its load would put it back. Returns whether the asset
+    /// was dropped.
+    pub fn forget_asset<T: Asset>(&self, source: &AssetSource) -> bool {
+        let handle = AssetHandle {
+            source: source.clone(),
+            asset_type: TypeId::of::<T>(),
+        };
+        let forgotten = Self::forget_unless_loading(&mut self.inner.borrow_mut(), &handle);
+        if forgotten {
+            self.image_cache.evict_image(source);
+        }
+        forgotten
+    }
+
+    fn forget_unless_loading(
+        assets: &mut HashMap<AssetHandle, AssetStateInternal>,
+        handle: &AssetHandle,
+    ) -> bool {
+        match assets.get(handle) {
+            None | Some(AssetStateInternal::Loading { .. }) => false,
+            Some(_) => assets.remove(handle).is_some(),
+        }
+    }
+
     /// Tracks the current total size of raw assets in memory.
     pub fn get_total_raw_asset_size(&self) -> usize {
         self.inner

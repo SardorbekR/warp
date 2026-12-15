@@ -2824,6 +2824,19 @@ impl BlockList {
         ))
     }
 
+    /// The id of the kitty image a Unicode placeholder cell at `point` shows, if any.
+    pub fn kitty_placeholder_image_id_at_point(&self, point: &WithinBlock<Point>) -> Option<u32> {
+        let block = self.blocks.get(point.block_index.0)?;
+        let block_grid = match point.grid {
+            GridType::Output => block.output_grid(),
+            GridType::PromptAndCommand => block.prompt_and_command_grid(),
+            GridType::Prompt | GridType::Rprompt => return None,
+        };
+        block_grid
+            .grid_handler
+            .kitty_placeholder_image_id_at_point(point.inner)
+    }
+
     pub fn is_bootstrapped(&self) -> bool {
         self.bootstrap_stage.is_bootstrapped()
     }

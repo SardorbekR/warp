@@ -2044,6 +2044,28 @@ impl TerminalModel {
         }
     }
 
+    /// The kitty image that a Unicode placeholder cell at `point` shows, if any: its id and, when
+    /// the program sent the image as a file path, that path.
+    pub fn kitty_placeholder_image_at_point(
+        &self,
+        point: &WithinModel<Point>,
+    ) -> Option<(u32, Option<String>)> {
+        let image_id = match point {
+            WithinModel::AltScreen(inner_point) => self
+                .alt_screen
+                .kitty_placeholder_image_id_at_point(inner_point)?,
+            WithinModel::BlockList(inner_point) => self
+                .block_list
+                .kitty_placeholder_image_id_at_point(inner_point)?,
+        };
+        match self.image_id_to_metadata.get(&image_id)? {
+            StoredImageMetadata::Kitty(metadata) if !metadata.virtual_placements.is_empty() => {
+                Some((image_id, metadata.source_path.clone()))
+            }
+            _ => None,
+        }
+    }
+
     /// Get boundary of the word at the given point.
     pub fn fragment_boundary_at_point(
         &self,

@@ -33,6 +33,7 @@ use warp_util::standardized_path::StandardizedPath;
 use crate::ai::block_context::BlockContext;
 use crate::global_resource_handles::GlobalResourceHandlesProvider;
 pub(crate) mod docker_sandbox;
+mod image_preview;
 mod link_detection;
 mod open_in_warp;
 mod pane_impl;
@@ -2623,6 +2624,8 @@ pub struct TerminalView {
 
     /// Highlighted link (could be url or file path) on the screen.
     highlighted_link: HighlightedLinkOption,
+    /// The card that shows a bigger copy of a picture or image file under the mouse.
+    image_preview: image_preview::ImagePreviewState,
     open_grid_link_tool_tip: Option<GridHighlightedLink>,
 
     open_rich_content_link_tool_tip: Option<RichContentLinkTooltipInfo>,
@@ -4419,6 +4422,7 @@ impl TerminalView {
             pending_agent_scroll_target: None,
             find_link_tx,
             highlighted_link: HighlightedLinkOption::default(),
+            image_preview: Default::default(),
             last_hover_fragment_boundary: None,
             bootstrap_start: None,
             is_login_shell_bootstrapped: false,
@@ -10185,6 +10189,7 @@ impl TerminalView {
 
     /// Dismisses any open tooltips on the grid, returning whether any were actually closed.
     pub fn dismiss_tooltips(&mut self, ctx: &mut ViewContext<Self>) -> bool {
+        let image_preview_was_open = self.dismiss_image_preview(ctx);
         let was_open = self.is_any_tooltip_open();
         self.open_grid_link_tool_tip = None;
         self.open_secret_tool_tip = None;
@@ -10202,7 +10207,7 @@ impl TerminalView {
             // clear any lingering alternate pointers.
             ctx.reset_cursor();
         }
-        was_open
+        was_open || image_preview_was_open
     }
 
     fn is_any_tooltip_open(&self) -> bool {
@@ -19465,6 +19470,8 @@ impl TerminalView {
             && self.highlighted_link.is_some()
         {
             self.open_grid_link_tool_tip = self.highlighted_link.clone_inner();
+            // The link's buttons take the place of its image preview card.
+            self.dismiss_image_preview(ctx);
             self.focus_terminal(ctx);
         } else {
             self.open_grid_link_tool_tip = None;
@@ -27821,6 +27828,9 @@ impl TypedActionView for TerminalView {
             | CopyGridSecret(_)
             | CopyRichContentSecret(_)
             | ShowInFileExplorer(_)
+            | ImagePreviewCardHovered(_)
+            | ResizeImagePreview(_)
+            | OpenImageInPreview(_)
             | OpenFileInWarp(_)
             | CtrlD
             | CtrlC
@@ -28273,6 +28283,15 @@ impl TypedActionView for TerminalView {
                 send_telemetry_from_ctx!(TelemetryEvent::ShowInFileExplorer, ctx);
 
                 ctx.open_file_path_in_explorer(path);
+            }
+            ImagePreviewCardHovered(hovered) => {
+                self.set_image_preview_card_hovered(*hovered, ctx);
+            }
+            ResizeImagePreview(long_side) => {
+                self.resize_image_preview(*long_side, ctx);
+            }
+            OpenImageInPreview(path) => {
+                self.open_image_in_preview(path, ctx);
             }
             OpenFileInWarp(path) => {
                 self.open_file_in_warp(path.clone(), ctx);
@@ -29274,6 +29293,8 @@ impl View for TerminalView {
         if self.is_any_tooltip_open() {
             self.render_grid_tooltip(&mut stack, &model, appearance, app);
         }
+
+        self.render_image_preview(&mut stack, appearance, app);
 
         // Show progress steps while waiting for an ambient agent to start. CloudModeSetupV2 uses
         // the agent status bar for setup/follow-up progress.

@@ -405,3 +405,49 @@ fn an_empty_image_or_cell_draws_nothing() {
         None
     );
 }
+
+#[test]
+fn looks_up_the_image_of_a_cell_using_the_cells_to_its_left() {
+    // The id's high byte is only on the first cell; the others inherit it.
+    let fg = Color::Indexed(42);
+    let row = vec![
+        Cell::default(),
+        placeholder(fg, &[D0, D0, D2]),
+        placeholder(fg, &[]),
+        placeholder(fg, &[]),
+    ];
+    let cell_at = |col: usize| row.get(col);
+    assert_eq!(image_id_at(3, cell_at), Some(33_554_474));
+    assert_eq!(image_id_at(1, cell_at), Some(33_554_474));
+    assert_eq!(image_id_at(0, cell_at), None);
+    assert_eq!(image_id_at(4, cell_at), None);
+}
+
+#[test]
+fn looks_up_the_right_image_when_two_sit_side_by_side() {
+    let row = vec![
+        placeholder(rgb_id(7), &[D0, D0]),
+        placeholder(rgb_id(7), &[D0, D1]),
+        placeholder(rgb_id(9), &[D0, D0]),
+        placeholder(rgb_id(9), &[D0, D1]),
+    ];
+    let cell_at = |col: usize| row.get(col);
+    assert_eq!(image_id_at(1, cell_at), Some(7));
+    assert_eq!(image_id_at(2, cell_at), Some(9));
+    assert_eq!(image_id_at(3, cell_at), Some(9));
+}
+
+#[test]
+fn a_lookup_in_a_very_long_run_reads_a_bounded_number_of_cells() {
+    // Every cell names its own column, so the bound does not change the answer.
+    let row: Vec<Cell> = (0..2000)
+        .map(|_| placeholder(rgb_id(5), &[D0]))
+        .collect();
+    let reads = std::cell::Cell::new(0usize);
+    let cell_at = |col: usize| {
+        reads.set(reads.get() + 1);
+        row.get(col)
+    };
+    assert_eq!(image_id_at(1999, cell_at), Some(5));
+    assert!(reads.get() <= MAX_LOOKUP_CELLS + 1, "read {} cells", reads.get());
+}

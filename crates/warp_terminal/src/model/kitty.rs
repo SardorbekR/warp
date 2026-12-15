@@ -1,8 +1,7 @@
 use std::cmp::min;
 use std::io::Read;
-use std::str;
 #[cfg(feature = "local_fs")]
-use std::{env, fs};
+use std::{env, fs, str};
 
 use anyhow::Result;
 use base64::Engine;
@@ -134,13 +133,14 @@ impl TryFrom<KittyMessage> for KittyImage {
             decode_kitty_image_data(message.payload, message.control_data.compressed)?;
 
         // The file an image was read from (`t=f`), kept so the UI can offer to open it.
+        #[cfg_attr(not(feature = "local_fs"), allow(unused_mut))]
         let mut source_path = None;
         let decoded_data = match message.control_data.transmission_medium {
             KittyTransmissionMedium::Direct => decoded_data,
             KittyTransmissionMedium::SimpleFile => {
-                source_path = str::from_utf8(&decoded_data).ok().map(str::to_owned);
                 cfg_if::cfg_if! {
                     if #[cfg(feature = "local_fs")] {
+                        source_path = str::from_utf8(&decoded_data).ok().map(str::to_owned);
                         read_file(decoded_data, false)?
                     } else {
                         return Err(InvalidKittyPayload::FileError(FileError::UnsupportedPlatform));

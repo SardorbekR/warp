@@ -537,6 +537,7 @@ fn render_grid_without_ligatures<'a>(
         .as_ref()
         .filter(|url| is_url_visible(url, start_row, end_row));
     let mut has_seen_cell_in_link = false;
+    let mut has_seen_cell_in_hovered_link = false;
 
     // Collect cell decorations and native glyphs as we loop through the grid, but don't draw
     // them within the loop b/c they might get overlapped by background colors. Background colors
@@ -794,6 +795,16 @@ fn render_grid_without_ligatures<'a>(
 
             if visible_url.is_some_and(|link| link.contains(Point::new(offset_row, col))) {
                 cell_type.is_url = true;
+                if !has_seen_cell_in_hovered_link {
+                    has_seen_cell_in_hovered_link = true;
+                    ctx.position_cache.cache_position_for_one_frame(
+                        HOVERED_LINK_FIRST_CELL_POSITION_ID.to_owned(),
+                        RectF::new(
+                            grid_origin + cell_size * vec2f(col as f32, offset_row as f32),
+                            cell_size,
+                        ),
+                    );
+                }
             };
 
             if visible_tool_tip.is_some_and(|link| link.contains(Point::new(offset_row, col))) {
@@ -1063,6 +1074,7 @@ fn render_grid_with_ligatures<'a>(
         .as_ref()
         .filter(|url| is_url_visible(url, start_row, end_row));
     let mut has_seen_cell_in_link = false;
+    let mut has_seen_cell_in_hovered_link = false;
 
     // Collect cell decorations and native glyphs as we loop through the grid, but don't draw
     // them within the loop b/c they might get overlapped by background colors. Background colors
@@ -1359,6 +1371,16 @@ fn render_grid_with_ligatures<'a>(
 
             if visible_url.is_some_and(|link| link.contains(Point::new(offset_row, col))) {
                 cell_type.is_url = true;
+                if !has_seen_cell_in_hovered_link {
+                    has_seen_cell_in_hovered_link = true;
+                    ctx.position_cache.cache_position_for_one_frame(
+                        HOVERED_LINK_FIRST_CELL_POSITION_ID.to_owned(),
+                        RectF::new(
+                            grid_origin + cell_size * vec2f(col as f32, offset_row as f32),
+                            cell_size,
+                        ),
+                    );
+                }
             };
 
             if visible_tool_tip.is_some_and(|link| link.contains(Point::new(offset_row, col))) {
@@ -1899,6 +1921,8 @@ fn render_kitty_placeholder_images(
         return;
     }
     let scale_factor = ctx.scene.scale_factor();
+    // The part of each image on screen, for the image preview card to sit next to.
+    let mut visible_rects: Vec<(u32, RectF)> = Vec::new();
     for tile in kitty_placeholder::resolve_tiles(cells) {
         let Some(StoredImageMetadata::Kitty(metadata)) = image_metadata.get(&tile.image_id) else {
             continue;
@@ -1943,6 +1967,9 @@ fn render_kitty_placeholder_images(
 
         ctx.scene
             .start_layer(warpui::ClipBounds::BoundedByActiveLayerAnd(geometry.clip_rect));
+        // The image is part of the grid: its layer must not cover the cells for clicks and
+        // scrolling, which the terminal (and the program in it) still handle.
+        ctx.scene.set_active_layer_click_through();
         ctx.scene.draw_image(
             geometry.image_rect,
             image.clone(),
@@ -1950,8 +1977,30 @@ fn render_kitty_placeholder_images(
             CornerRadius::with_all(Radius::Pixels(KITTY_PLACEHOLDER_IMAGE_CORNER_RADIUS)),
         );
         ctx.scene.stop_layer();
+
+        if let Some(visible) = geometry.image_rect.intersection(geometry.clip_rect) {
+            match visible_rects.iter_mut().find(|(id, _)| *id == tile.image_id) {
+                Some((_, rect)) => *rect = rect.union_rect(visible),
+                None => visible_rects.push((tile.image_id, visible)),
+            }
+        }
+    }
+
+    for (image_id, rect) in visible_rects {
+        ctx.position_cache
+            .cache_position_for_one_frame(kitty_image_position_id(image_id), rect);
     }
 }
+
+/// The position id under which the renderer saves where a kitty placeholder image is on screen
+/// (for one frame), so that an overlay can be placed next to it.
+pub(crate) fn kitty_image_position_id(image_id: u32) -> String {
+    format!("terminal_view:kitty_image:{image_id}")
+}
+
+/// The position id under which the renderer saves the first visible cell of the link under the
+/// mouse (for one frame), so that an overlay can be placed next to it.
+pub(crate) const HOVERED_LINK_FIRST_CELL_POSITION_ID: &str = "terminal_view:hovered_link_first_cell";
 
 /// Corner radius of images shown through kitty placeholders, so small thumbnails read as
 /// pictures rather than blocks of color.

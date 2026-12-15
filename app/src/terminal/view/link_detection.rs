@@ -29,6 +29,9 @@ cfg_if::cfg_if! {
 #[cfg(feature = "local_fs")]
 use warp_errors::report_error;
 
+#[cfg(feature = "local_fs")]
+use super::image_preview;
+
 use super::{FindLinkArg, TerminalEditor};
 
 // "a/" and "b/" are prefixes specific to Git Diff
@@ -359,6 +362,9 @@ impl super::TerminalView {
         from_editor: TerminalEditor,
         ctx: &mut ViewContext<Self>,
     ) {
+        // A picture or image path under the mouse opens a bigger copy of it.
+        self.update_image_preview_hover(position.as_ref(), ctx);
+
         // Do not highlight the url while selecting text or blocks, or if the window is not active.
         if self.terminal_is_selecting(&self.model.lock(), ctx)
             || self.is_navigated_away_from_window(ctx)
@@ -583,10 +589,29 @@ impl super::TerminalView {
         };
 
         match pwd_to_scan_for {
-            // Check if we are hovering on any file path. Don't scan for file path
-            // if user is hovering from an editor like vim or nano.
-            Some(path) if matches!(from_editor, TerminalEditor::No) => {
-                let possible_paths = self.model.lock().possible_file_paths_at_point(position);
+            // Check if we are hovering on any file path. In an editor like vim or nano (or a
+            // full-screen program that takes the mouse, like Claude Code), only look for paths
+            // to image files, which show a preview card.
+            Some(path) => {
+                let image_paths_only = matches!(from_editor, TerminalEditor::Yes);
+                let possible_paths: Vec<_> = self
+                    .model
+                    .lock()
+                    .possible_file_paths_at_point(position)
+                    .filter(|possible_path| {
+                        !image_paths_only
+                            || image_preview::may_name_image_file(
+                                &possible_path.get_inner().path.path,
+                            )
+                    })
+                    .collect();
+                if possible_paths.is_empty() {
+                    if self.highlighted_link.take(&mut self.model.lock()).is_some() {
+                        ctx.reset_cursor();
+                        ctx.notify();
+                    }
+                    return;
+                }
                 let max_columns = self.size_info.columns;
                 let shell_launch_data = self
                     .active_block_session_id()
@@ -601,10 +626,11 @@ impl super::TerminalView {
                     .spawn(move || {
                         let paths = Self::compute_valid_paths(
                             &path,
-                            possible_paths,
+                            possible_paths.into_iter(),
                             max_columns,
                             shell_launch_data,
-                        );
+                        )
+                        .filter(|link| !image_paths_only || Self::is_image_file_link(link));
                         let _ = tx.send(paths);
                     })
                     .map_err(|e| {
@@ -754,6 +780,17 @@ impl super::TerminalView {
         link.map(GridHighlightedLink::File)
     }
 
+    /// Whether a found link is a path to an image file the preview card can show.
+    fn is_image_file_link(link: &GridHighlightedLink) -> bool {
+        match link {
+            GridHighlightedLink::File(file_link) => {
+                let path = &file_link.get_inner().absolute_path;
+                image_preview::is_previewable_image_path(path) && path.is_file()
+            }
+            GridHighlightedLink::Url(_) | GridHighlightedLink::Hyperlink { .. } => false,
+        }
+    }
+
     fn create_valid_link(
         absolute_path: PathBuf,
         line_and_column_num: Option<LineAndColumnArg>,
@@ -793,6 +830,9 @@ impl super::TerminalView {
             ctx.set_cursor_shape(Cursor::PointingHand);
             ctx.notify();
         }
+        drop(model);
+        // The path under the mouse may be an image to preview.
+        self.refresh_image_preview_hover(ctx);
     }
 }
 

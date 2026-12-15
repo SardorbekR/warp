@@ -268,6 +268,12 @@ pub enum TerminalAction {
     },
     CopyRichContentSecret(RichContentSecretTooltipInfo),
     ShowInFileExplorer(PathBuf),
+    /// The mouse moved onto (true) or off (false) the image preview card.
+    ImagePreviewCardHovered(bool),
+    /// The image preview card was resized: its new longer side, in points.
+    ResizeImagePreview(f32),
+    /// Open an image file in Preview (the default app outside macOS).
+    OpenImageInPreview(PathBuf),
     OpenFileInWarp(PathBuf),
     #[cfg(feature = "local_fs")]
     OpenCodeInWarp {
@@ -603,6 +609,9 @@ impl fmt::Debug for TerminalAction {
             CopyGridSecret(_) => f.write_str("CopyGridSecret"),
             CopyRichContentSecret(_) => f.write_str("CopyRichContentSecret"),
             ShowInFileExplorer(_) => f.write_str("ShowInFileExplorer"),
+            ImagePreviewCardHovered(hovered) => write!(f, "ImagePreviewCardHovered({hovered})"),
+            ResizeImagePreview(_) => f.write_str("ResizeImagePreview"),
+            OpenImageInPreview(_) => f.write_str("OpenImageInPreview"),
             OpenFileInWarp(_) => f.write_str("OpenFileInWarp"),
             #[cfg(feature = "local_fs")]
             OpenCodeInWarp { .. } => f.write_str("OpenCodeInWarp"),
