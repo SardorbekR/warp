@@ -22,9 +22,11 @@ plugin draws nothing, so nothing changes there.
 
 Claude Code draws only PNG files. A PNG up to 1.5 MB and 2048 pixels a side is
 drawn from the file itself. Any other picture (a bigger screenshot, JPEG, GIF,
-WebP, HEIC, TIFF, BMP) is drawn from a PNG copy at most 1024 pixels a side,
-made with `sips`, which comes with macOS (on Linux, ImageMagick's `convert`,
-when it is installed). The copies are kept in the plugin's
+WebP, HEIC, TIFF, BMP) is drawn from a PNG copy at most 1024 pixels a side.
+On macOS the copy is made with ImageIO (through `osascript`, which comes with
+macOS), which turns phone photos upright; `sips` is the fallback, and it keeps
+a photo's pixels as stored. On Linux it is ImageMagick's `convert`, when it is
+installed. The copies are kept in the plugin's
 data folder under `thumbs/` and removed after 14 days. Beside each copy,
 `<copy>.source` holds the path of the original, so the bigger copy WarpOss
 shows, and its Show in Finder and Open in Preview buttons, are about the

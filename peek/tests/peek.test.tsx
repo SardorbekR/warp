@@ -1,11 +1,12 @@
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { namedImagePaths } from '../hooks/register'
+import { namedImagePaths, UPRIGHT_COPY } from '../hooks/register'
 
 // The first 24 bytes of PNG files of these sizes, base64: all the plugin reads of a PNG.
 const PNG_1600X1000 = 'iVBORw0KGgoAAAANSUhEUgAABkAAAAPo'
 const PNG_1024X640 = 'iVBORw0KGgoAAAANSUhEUgAABAAAAAKA'
+const PNG_640X1024 = 'iVBORw0KGgoAAAANSUhEUgAAAoAAAAQA'
 
 type File = { size: number; header?: string }
 
@@ -13,7 +14,12 @@ type File = { size: number; header?: string }
 const WHOLE = { isStdoutTruncated: false, isStderrTruncated: false }
 
 // Stands for the Mac the plugin runs on: its files, environment and commands.
-function mac(on: On, files: Record<string, File>, env: Record<string, string> = { CLAUDE_CODE_FORCE_TERMINAL_IMAGES: '1' }) {
+function mac(
+  on: On,
+  files: Record<string, File>,
+  env: Record<string, string> = { CLAUDE_CODE_FORCE_TERMINAL_IMAGES: '1' },
+  imageIO: 'works' | 'fails' = 'works',
+) {
   const writes: { path: string; text: string }[] = []
   const runs: string[][] = []
   on('env.get', (_, e) => ({ value: env[e.name] }))
@@ -41,6 +47,12 @@ function mac(on: On, files: Record<string, File>, env: Record<string, string> = 
   })
   on('process.run', (_, e) => {
     runs.push([...e.argv])
+    if (e.argv[0] === '/usr/bin/osascript') {
+      const copy = e.argv[6]
+      if (imageIO === 'fails' || copy === undefined) return { value: { exitCode: 1, stdout: '', stderr: 'no', ...WHOLE } }
+      files[copy] = { size: 700_000, header: PNG_640X1024 }
+      return { value: { exitCode: 0, stdout: 'ok\n', stderr: '', ...WHOLE } }
+    }
     if (e.argv.includes('-g')) return { value: { exitCode: 0, stdout: 'x\n  pixelWidth: 3024\n  pixelHeight: 1890\n', stderr: '', ...WHOLE } }
     const out = e.argv[e.argv.indexOf('--out') + 1]
     if (out !== undefined) files[out] = { size: 900_000, header: PNG_1024X640 }
@@ -116,7 +128,25 @@ test('a big screenshot is drawn from a smaller copy that names its original', as
   const source = image?.props.source as { file: string } | undefined
   expect(source?.file).toMatch(/^\/data\/peek\/thumbs\/[0-9a-f]{16}\.png$/)
   expect(writes).toEqual([{ path: `${source?.file}.source`, text: '/shots/big.png' }])
-  expect(runs[1]).toEqual(['/usr/bin/sips', '-s', 'format', 'png', '-Z', '1024', '/shots/big.png', '--out', source?.file])
+  expect(runs[1]).toEqual(['/usr/bin/osascript', '-l', 'JavaScript', '-e', UPRIGHT_COPY, '/shots/big.png', source?.file, '1024'])
+  // The copy ImageIO wrote is 640 x 1024 (upright), at 2.1 rows a column.
+  expect(image?.props.columns).toBe(5)
+  await ui.unmount()
+})
+
+test('where ImageIO fails, sips makes the copy', async ($, on) => {
+  const { runs } = mac(
+    on,
+    { '/shots/photo.jpg': { size: 3_000_000 } },
+    { CLAUDE_CODE_FORCE_TERMINAL_IMAGES: '1' },
+    'fails',
+  )
+  const ui = await $.ui.mount(readGroup('/shots/photo.jpg'))
+  await ui.redraw()
+  const image = await ui.find({ type: 'Image' })
+  const source = image?.props.source as { file: string } | undefined
+  expect(runs[1]?.[0]).toBe('/usr/bin/osascript')
+  expect(runs[2]).toEqual(['/usr/bin/sips', '-s', 'format', 'png', '-Z', '1024', '/shots/photo.jpg', '--out', source?.file])
   // 1024 x 640 at 2.1 rows a column.
   expect(image?.props.columns).toBe(13)
   await ui.unmount()

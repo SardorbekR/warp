@@ -7,7 +7,9 @@ import type { Elements, EngineInterface, Register, RenderElement } from 'claude-
 //
 // Claude Code draws only PNG files. A PNG that is small enough is drawn from the file
 // itself; any other picture (a big screenshot, a JPEG, HEIC, ...) from a PNG copy at most
-// 1024 pixels a side in the plugin's data folder, made with sips on macOS. Beside each copy,
+// 1024 pixels a side in the plugin's data folder. On macOS the copy is made by ImageIO, which
+// turns phone photos upright (sips keeps their pixels as stored, with the turn only noted in
+// the metadata that terminals ignore); sips is the fallback. Beside each copy,
 // `<copy>.source` holds the path of the file it was made from, so WarpOss's preview card
 // shows and opens the original.
 
@@ -141,14 +143,43 @@ async function pictureSize($: $, path: string, os: string | undefined) {
   return ran.exitCode === 0 && width > 0 && height > 0 ? { width, height } : undefined
 }
 
+// A JavaScript for Automation script (run by osascript, which comes with macOS) that writes
+// an upright PNG copy of a picture: ImageIO's thumbnail with the photo's orientation applied,
+// at most `side` pixels a side, saved with no metadata. Arguments: picture, copy, side.
+export const UPRIGHT_COPY = `ObjC.import('Foundation'); ObjC.import('ImageIO');
+function run(argv) {
+  var url = function (path) { return $.NSURL.fileURLWithPath(path) };
+  var source = $.CGImageSourceCreateWithURL(url(argv[0]), null);
+  if (!source) throw new Error('unreadable picture');
+  var options = $.NSMutableDictionary.alloc.init;
+  options.setObjectForKey($.NSNumber.numberWithBool(true), $('kCGImageSourceCreateThumbnailFromImageAlways'));
+  options.setObjectForKey($.NSNumber.numberWithBool(true), $('kCGImageSourceCreateThumbnailWithTransform'));
+  options.setObjectForKey($.NSNumber.numberWithInt(Number(argv[2])), $('kCGImageSourceThumbnailMaxPixelSize'));
+  var image = $.CGImageSourceCreateThumbnailAtIndex(source, 0, options);
+  if (!image) throw new Error('no picture made');
+  var copy = $.CGImageDestinationCreateWithURL(url(argv[1]), $('public.png'), 1, null);
+  if (!copy) throw new Error('cannot write the copy');
+  $.CGImageDestinationAddImage(copy, image, null);
+  if (!$.CGImageDestinationFinalize(copy)) throw new Error('cannot finish the copy');
+  return 'ok';
+}`
+
 // Writes a PNG copy of `path`, at most COPY_SIDE pixels a side, to `copy`.
 async function convert($: $, path: string, copy: string, os: string | undefined): Promise<boolean> {
   const size = await pictureSize($, path, os)
   if (size === undefined) return false
-  const shrink = Math.max(size.width, size.height) > COPY_SIDE
+  const longest = Math.max(size.width, size.height)
+  if (os === 'macos') {
+    const side = String(Math.min(longest, COPY_SIDE))
+    const upright = await $.process
+      .run(['/usr/bin/osascript', '-l', 'JavaScript', '-e', UPRIGHT_COPY, path, copy, side], { timeoutMs: 30_000 })
+      .catch(() => undefined)
+    if (upright?.exitCode === 0 && (await pngSize($, copy).catch(() => undefined)) !== undefined) return true
+    await $.fs.remove(copy).catch(() => undefined)
+  }
   const argv =
     os === 'macos'
-      ? ['/usr/bin/sips', '-s', 'format', 'png', ...(shrink ? ['-Z', String(COPY_SIDE)] : []), path, '--out', copy]
+      ? ['/usr/bin/sips', '-s', 'format', 'png', ...(longest > COPY_SIDE ? ['-Z', String(COPY_SIDE)] : []), path, '--out', copy]
       : ['convert', `${path}[0]`, '-auto-orient', '-thumbnail', `${COPY_SIDE}x${COPY_SIDE}>`, `png:${copy}`]
   const ran = await $.process.run(argv, { timeoutMs: 30_000 })
   return ran.exitCode === 0
