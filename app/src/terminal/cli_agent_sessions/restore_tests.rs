@@ -3,6 +3,7 @@ use crate::terminal::cli_agent_sessions::{CLIAgentInputState, CLIAgentSessionCon
 
 const CLAUDE_ID: &str = "3f2a9c1e-8d4b-4f6a-9e2d-1b7c5a0f8e3d";
 const CODEX_ID: &str = "019a6c2e-7b1d-7e42-a5f3-2c9d8e1b4a60";
+const AGY_ID: &str = "19c6e01d-76b4-488b-ac27-c2dbdf7fbcae";
 
 /// The pane's running command is the agent, started from its local shell.
 const LOCAL_AGENT: LaunchObservation = LaunchObservation {
@@ -1103,4 +1104,113 @@ fn start_new_commands_open_the_agent_in_the_launch_directory() {
         gemini.command_line(SessionCommand::StartNew, ShellType::Bash),
         None
     );
+}
+
+#[test]
+fn agy_records_round_trip_and_are_resumable() {
+    let original = record(CLIAgent::Antigravity, Some(AGY_ID), Some("/proj"));
+    let json = original.to_json().expect("record should serialize");
+    assert!(json.contains(r#""agent":"Antigravity""#), "{json}");
+    assert_eq!(PersistedCLIAgentSession::from_json(&json), Some(original));
+    let minimal = format!(r#"{{"v":1,"agent":"Antigravity","session_id":"{AGY_ID}"}}"#);
+    let restored = PersistedCLIAgentSession::from_json(&minimal).expect("record should parse");
+    assert_eq!(restored.agent, CLIAgent::Antigravity);
+    assert!(is_resumable_agent(CLIAgent::Antigravity));
+}
+
+#[test]
+fn live_agy_session_is_persisted_once_it_reports_its_conversation() {
+    let reported = live_session(
+        CLIAgent::Antigravity,
+        context(Some(AGY_ID), Some("/proj"), Some("fix the login page")),
+    );
+    let live = PersistedCLIAgentSession::from_live_session(&reported, None, None, LOCAL_AGENT, 5)
+        .expect("agy sessions are persisted");
+    assert_eq!(live.agent, CLIAgent::Antigravity);
+    assert_eq!(live.session_id.as_deref(), Some(AGY_ID));
+    assert_eq!(live.launch_cwd.as_deref(), Some("/proj"));
+    assert_eq!(live.title.as_deref(), Some("fix the login page"));
+    assert!(live.can_resume_here());
+    assert!(!live.awaiting_first_prompt);
+
+    // Before the hook reports the conversation (it does with the first prompt), there's nothing
+    // to resume.
+    let detected = live_session(CLIAgent::Antigravity, CLIAgentSessionContext::default());
+    assert_eq!(
+        PersistedCLIAgentSession::from_live_session_or_awaiting_first_prompt(
+            &detected,
+            Some("/proj"),
+            None,
+            LOCAL_AGENT,
+            5
+        ),
+        None
+    );
+}
+
+#[test]
+fn agy_resumes_with_the_command_it_prints_on_exit() {
+    let restored = record(
+        CLIAgent::Antigravity,
+        Some(AGY_ID),
+        Some("/Users/me/my proj"),
+    );
+    assert_eq!(
+        restored.resume_command_steps(ShellType::Zsh, Some("/Users/me")),
+        Some(vec![
+            "cd '/Users/me/my proj'".to_owned(),
+            format!("agy --conversation={AGY_ID}"),
+        ])
+    );
+    assert_eq!(
+        restored.resume_command_steps(ShellType::Zsh, Some("/Users/me/my proj")),
+        Some(vec![format!("agy --conversation={AGY_ID}")])
+    );
+    assert_eq!(
+        restored.resume_command_line(ShellType::Bash),
+        Some(format!(
+            "cd '/Users/me/my proj' && agy --conversation={AGY_ID}"
+        ))
+    );
+    assert_eq!(
+        restored.resume_command_line(ShellType::Fish),
+        Some(format!(
+            "cd '/Users/me/my proj' && agy --conversation={AGY_ID}"
+        ))
+    );
+    assert_eq!(
+        restored.resume_command_line(ShellType::PowerShell),
+        Some(format!(
+            "Set-Location -LiteralPath '/Users/me/my proj'; if ($?) {{ agy --conversation='{AGY_ID}' }}"
+        ))
+    );
+    assert_eq!(
+        restored.command_line(SessionCommand::StartNew, ShellType::Zsh),
+        Some("cd '/Users/me/my proj' && agy".to_owned())
+    );
+}
+
+#[test]
+fn agy_is_never_resumed_without_its_conversation_id() {
+    // `agy -c` would pick the most recent conversation, which may be another tab's.
+    for session_id in [None, Some("x; rm -rf ~"), Some("-c")] {
+        let restored = record(CLIAgent::Antigravity, session_id, Some("/proj"));
+        assert_eq!(
+            restored.resume_command_line(ShellType::Zsh),
+            None,
+            "{session_id:?}"
+        );
+        assert_eq!(
+            restored.resume_command_steps(ShellType::Zsh, None),
+            None,
+            "{session_id:?}"
+        );
+    }
+}
+
+#[test]
+fn only_agy_reports_its_session_late() {
+    assert!(!reports_session_on_start(CLIAgent::Antigravity));
+    assert!(reports_session_on_start(CLIAgent::Claude));
+    assert!(reports_session_on_start(CLIAgent::Codex));
 }

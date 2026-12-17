@@ -1500,6 +1500,216 @@ fn failed_exit_after_an_acknowledged_resume_offers_the_session_again() {
     })
 }
 
+/// Fork: a restored agy (Antigravity CLI) session.
+fn restored_agy_record() -> PersistedCLIAgentSession {
+    PersistedCLIAgentSession {
+        agent: CLIAgent::Antigravity,
+        ..restored_record()
+    }
+}
+
+/// Fork: what the WarpOss agy hook reports when a prompt is sent to agy's conversation
+/// `session_id`.
+fn agy_prompt(app: &mut App, view_id: EntityId, session_id: &str, query: &str) {
+    let event = CLIAgentEvent {
+        source: CLIAgentEventSource::RichPlugin,
+        v: 1,
+        agent: CLIAgent::Antigravity,
+        event: CLIAgentEventType::PromptSubmit,
+        session_id: Some(session_id.to_owned()),
+        cwd: Some(launch_dir()),
+        project: None,
+        payload: CLIAgentEventPayload {
+            query: Some(query.to_owned()),
+            ..Default::default()
+        },
+    };
+    CLIAgentSessionsModel::handle(app).update(app, |sessions, ctx| {
+        sessions.update_from_event(view_id, &event, ctx);
+    });
+}
+
+#[test]
+fn queued_agy_resume_types_agys_own_resume_command() {
+    App::test((), |mut app| async move {
+        let terminal = terminal(&mut app);
+        restore(&mut app, &terminal, restored_agy_record());
+        assert_eq!(resume(&mut app, &terminal), CLIAgentResumeOutcome::Resumed);
+        wait_for(&app, |app| {
+            phase(app, &terminal) == RecoveryPhase::ResumePending
+        })
+        .await;
+
+        assert_eq!(phase(&app, &terminal), RecoveryPhase::ResumePending);
+        assert!(command_was_sent(&app, &terminal, &cd_command()));
+        assert_eq!(
+            pending_steps(&app, &terminal),
+            vec![(
+                ResumeStep::Agent,
+                format!("agy --conversation={SESSION_ID}")
+            )]
+        );
+        assert_eq!(snapshot(&app, &terminal), Some(restored_agy_record()));
+    })
+}
+
+#[test]
+fn a_resumed_agy_session_is_acknowledged_once_its_command_runs() {
+    App::test((), |mut app| async move {
+        let terminal = bootstrapped_terminal(&mut app).await;
+        let view_id = terminal.id();
+        restore(&mut app, &terminal, restored_agy_record());
+        mark_resume_step_running(&mut app, &terminal, ResumeStep::Agent, &[]);
+
+        // agy runs no hook until the first prompt: only command detection sees it start.
+        start_live_session(
+            &mut app,
+            view_id,
+            live_session(CLIAgent::Antigravity, false, None, None),
+        );
+        assert_eq!(phase(&app, &terminal), RecoveryPhase::Tracking);
+        // Quitting WarpOss (or a crash) before the first prompt still brings it back.
+        assert_eq!(snapshot(&app, &terminal), Some(restored_agy_record()));
+
+        // The first prompt reports the same conversation: nothing changes but the title.
+        agy_prompt(&mut app, view_id, SESSION_ID, "and the signup page");
+        let live = snapshot(&app, &terminal).expect("the resumed agy session is persisted");
+        assert_eq!(live.agent, CLIAgent::Antigravity);
+        assert_eq!(live.session_id.as_deref(), Some(SESSION_ID));
+        assert_eq!(live.launch_cwd, Some(launch_dir()));
+        assert_eq!(live.title.as_deref(), Some("and the signup page"));
+        assert!(live.can_resume_here());
+
+        // Every way out of agy exits 0: the session was quit deliberately and stays closed.
+        end_live_session(&mut app, view_id);
+        complete_agent_block(&mut app, &terminal, true);
+        assert_eq!(snapshot(&app, &terminal), None);
+        assert_eq!(restorable(&app, &terminal), None);
+    })
+}
+
+#[test]
+fn a_resumed_agy_session_quit_before_its_first_prompt_stays_closed() {
+    App::test((), |mut app| async move {
+        let terminal = bootstrapped_terminal(&mut app).await;
+        let view_id = terminal.id();
+        restore(&mut app, &terminal, restored_agy_record());
+        mark_resume_step_running(&mut app, &terminal, ResumeStep::Agent, &[]);
+        start_live_session(
+            &mut app,
+            view_id,
+            live_session(CLIAgent::Antigravity, false, None, None),
+        );
+
+        end_live_session(&mut app, view_id);
+        complete_agent_block(&mut app, &terminal, true);
+        assert_eq!(snapshot(&app, &terminal), None);
+        assert_eq!(restorable(&app, &terminal), None);
+        assert!(!has_banner(&app, &terminal));
+    })
+}
+
+#[test]
+fn a_resumed_agy_session_that_opened_another_conversation_is_replaced_by_it() {
+    App::test((), |mut app| async move {
+        let terminal = bootstrapped_terminal(&mut app).await;
+        let view_id = terminal.id();
+        restore(&mut app, &terminal, restored_agy_record());
+        mark_resume_step_running(&mut app, &terminal, ResumeStep::Agent, &[]);
+        start_live_session(
+            &mut app,
+            view_id,
+            live_session(CLIAgent::Antigravity, false, None, None),
+        );
+
+        // agy didn't find the conversation (it then starts a new one) or the user switched to
+        // another with /resume: the first prompt reports that one, and it is what comes back.
+        agy_prompt(&mut app, view_id, OTHER_SESSION_ID, "start over");
+        let live = snapshot(&app, &terminal).expect("the new agy conversation is persisted");
+        assert_eq!(live.session_id.as_deref(), Some(OTHER_SESSION_ID));
+        assert_eq!(live.title.as_deref(), Some("start over"));
+        assert_eq!(phase(&app, &terminal), RecoveryPhase::Tracking);
+    })
+}
+
+#[test]
+fn a_crashed_agy_resume_offers_the_session_again() {
+    App::test((), |mut app| async move {
+        let terminal = bootstrapped_terminal(&mut app).await;
+        let view_id = terminal.id();
+        restore(&mut app, &terminal, restored_agy_record());
+        mark_resume_step_running(&mut app, &terminal, ResumeStep::Agent, &[]);
+        start_live_session(
+            &mut app,
+            view_id,
+            live_session(CLIAgent::Antigravity, false, None, None),
+        );
+
+        end_live_session(&mut app, view_id);
+        complete_agent_block(&mut app, &terminal, false);
+        assert_eq!(phase(&app, &terminal), RecoveryPhase::Interrupted);
+        assert_eq!(restorable(&app, &terminal), Some(restored_agy_record()));
+    })
+}
+
+#[test]
+fn an_agy_session_is_only_taken_for_the_resumed_one_once_the_agent_command_runs() {
+    App::test((), |mut app| async move {
+        let terminal = terminal(&mut app);
+        let view_id = terminal.id();
+        restore(&mut app, &terminal, restored_agy_record());
+        // The `cd` before the agent command still runs.
+        mark_resume_step_running(
+            &mut app,
+            &terminal,
+            ResumeStep::ChangeDirectory,
+            &[(ResumeStep::Agent, "agy --conversation=x")],
+        );
+        start_live_session(
+            &mut app,
+            view_id,
+            live_session(CLIAgent::Antigravity, false, None, None),
+        );
+        assert_eq!(phase(&app, &terminal), RecoveryPhase::ResumePending);
+        assert_eq!(snapshot(&app, &terminal), Some(restored_agy_record()));
+
+        // Nor is one that runs while no resume command does.
+        let terminal = terminal_with_agy_resume_sent(&mut app);
+        start_live_session(
+            &mut app,
+            terminal.id(),
+            live_session(CLIAgent::Antigravity, false, None, None),
+        );
+        assert_eq!(phase(&app, &terminal), RecoveryPhase::ResumePending);
+    })
+}
+
+/// A pane whose agy resume was sent, with no resume command running any more.
+fn terminal_with_agy_resume_sent(app: &mut App) -> ViewHandle<TerminalView> {
+    let terminal = add_window_with_terminal(app, None);
+    restore(app, &terminal, restored_agy_record());
+    mark_resume_sent(app, &terminal);
+    terminal
+}
+
+#[test]
+fn a_resumed_claude_session_still_needs_its_session_id() {
+    App::test((), |mut app| async move {
+        let terminal = bootstrapped_terminal(&mut app).await;
+        let view_id = terminal.id();
+        restore(&mut app, &terminal, restored_record());
+        mark_resume_step_running(&mut app, &terminal, ResumeStep::Agent, &[]);
+
+        // Claude's plugin reports the session when Claude starts; until then it isn't confirmed.
+        start_live_session(
+            &mut app,
+            view_id,
+            live_session(CLIAgent::Claude, false, None, None),
+        );
+        assert_eq!(phase(&app, &terminal), RecoveryPhase::ResumePending);
+    })
+}
+
 /// Another terminal in the same app, in its own window.
 fn another_terminal(app: &mut App) -> ViewHandle<TerminalView> {
     add_window_with_terminal(app, None)

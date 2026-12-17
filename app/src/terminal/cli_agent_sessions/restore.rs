@@ -1,4 +1,5 @@
-//! Crash-recovery records for CLI agent sessions (Claude Code, Codex).
+//! Crash-recovery records for CLI agent sessions (Claude Code, Codex, and, in the fork, the
+//! Antigravity CLI `agy`).
 //!
 //! The latest CLI agent session seen in a terminal pane is persisted with the app state so that,
 //! after a crash or restart, the restored pane can offer to resume it.
@@ -14,7 +15,7 @@ use crate::terminal::shell::{ShellType, shell_quote_arg};
 /// 200 characters; this guards against unexpectedly large values.
 const MAX_TITLE_CHARS: usize = 200;
 
-/// Longest accepted agent session id. Claude Code and Codex use 36-character UUIDs.
+/// Longest accepted agent session id. Claude Code, Codex and agy use 36-character UUIDs.
 const MAX_SESSION_ID_LEN: usize = 128;
 
 /// Version of the persisted JSON format, stored under [`VERSION_KEY`]. Records with another
@@ -37,7 +38,7 @@ pub enum PersistedCLIAgentStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedCLIAgentSession {
     pub agent: CLIAgent,
-    /// The agent's own session id (Claude Code session id, Codex thread id).
+    /// The agent's own session id (Claude Code session id, Codex thread id, agy conversation id).
     #[serde(default)]
     pub session_id: Option<String>,
     /// The first working directory reported for `session_id`. Agents look sessions up relative
@@ -134,9 +135,13 @@ where
 }
 
 /// Whether Warp knows how to resume sessions of this agent.
+///
+/// Fork: agy (the Antigravity CLI) too. It reports its conversation id through the WarpOss agy
+/// hook (`session_id` in its `prompt_submit` and `stop` messages), and `agy --conversation=<id>`
+/// resumes that conversation.
 pub fn is_resumable_agent(agent: CLIAgent) -> bool {
     match agent {
-        CLIAgent::Claude | CLIAgent::Codex => true,
+        CLIAgent::Claude | CLIAgent::Codex | CLIAgent::Antigravity => true,
         CLIAgent::Gemini
         | CLIAgent::Amp
         | CLIAgent::Droid
@@ -149,12 +154,41 @@ pub fn is_resumable_agent(agent: CLIAgent) -> bool {
         | CLIAgent::Goose
         | CLIAgent::Hermes
         | CLIAgent::Vibe
-        | CLIAgent::Antigravity
         | CLIAgent::Grok
         | CLIAgent::Kiro
         | CLIAgent::Muse
         | CLIAgent::WarpTui
         | CLIAgent::Unknown => false,
+    }
+}
+
+/// Fork: whether the agent reports the session it runs as soon as it starts, so a resume is
+/// confirmed by the agent reporting the resumed session's id. Claude Code's and Codex's plugins
+/// send a `SessionStart` with it. agy runs its hooks only once a prompt is sent (a resumed
+/// conversation fires none before that), so its resume can only be confirmed by the resume
+/// command having started it: the command names the conversation.
+pub fn reports_session_on_start(agent: CLIAgent) -> bool {
+    match agent {
+        CLIAgent::Antigravity => false,
+        CLIAgent::Claude
+        | CLIAgent::Codex
+        | CLIAgent::Gemini
+        | CLIAgent::Amp
+        | CLIAgent::Droid
+        | CLIAgent::OpenCode
+        | CLIAgent::Copilot
+        | CLIAgent::Pi
+        | CLIAgent::OhMyPi
+        | CLIAgent::Auggie
+        | CLIAgent::CursorCli
+        | CLIAgent::Goose
+        | CLIAgent::Hermes
+        | CLIAgent::Vibe
+        | CLIAgent::Grok
+        | CLIAgent::Kiro
+        | CLIAgent::Muse
+        | CLIAgent::WarpTui
+        | CLIAgent::Unknown => true,
     }
 }
 
@@ -467,6 +501,14 @@ impl PersistedCLIAgentSession {
                 format!("codex resume {}", quote_shell_arg(id, shell_type))
             }
             (CLIAgent::Codex, SessionCommand::Resume, None) => "codex resume --last".to_owned(),
+            // Fork: the command agy itself prints when it exits. Without an id there's nothing
+            // to resume: `agy --continue` picks the most recent conversation, which may be
+            // another tab's.
+            (CLIAgent::Antigravity, SessionCommand::StartNew, _) => "agy".to_owned(),
+            (CLIAgent::Antigravity, SessionCommand::Resume, Some(id)) => {
+                format!("agy --conversation={}", quote_shell_arg(id, shell_type))
+            }
+            (CLIAgent::Antigravity, SessionCommand::Resume, None) => return None,
             (
                 CLIAgent::Gemini
                 | CLIAgent::Amp
@@ -480,7 +522,6 @@ impl PersistedCLIAgentSession {
                 | CLIAgent::Goose
                 | CLIAgent::Hermes
                 | CLIAgent::Vibe
-                | CLIAgent::Antigravity
                 | CLIAgent::Grok
                 | CLIAgent::Kiro
                 | CLIAgent::Muse

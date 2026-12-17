@@ -1,4 +1,5 @@
-//! Crash recovery for CLI agent sessions (Claude Code, Codex) in a terminal pane.
+//! Crash recovery for CLI agent sessions (Claude Code, Codex, and in the fork agy) in a terminal
+//! pane.
 //!
 //! The pane keeps a [`PersistedCLIAgentSession`] record that is saved with the app state. Its
 //! lifecycle:
@@ -18,7 +19,9 @@
 //! - **ResumePending**: the resume commands are being typed into the shell one at a time (a `cd`
 //!   to the launch directory, then the agent), each only into an empty input. The record is
 //!   kept, so another crash before the resumed agent reports back still has it. The resume is
-//!   acknowledged once the agent reports the same session id. If a command fails, or nothing ran
+//!   acknowledged once the agent reports the same session id, or (fork) for an agent that reports
+//!   its session only with the first prompt (agy), once the resume command has started it. If a
+//!   command fails, or nothing ran
 //!   within [`RESUME_ACKNOWLEDGEMENT_TIMEOUT`] (a command still waiting in the input is then
 //!   withdrawn), the record goes back to Interrupted. The agent command's block exiting
 //!   successfully once the resume was acknowledged clears the record.
@@ -41,7 +44,7 @@ use crate::settings::CompiledCommandsForCodingAgentToolbar;
 use crate::terminal::cli_agent_sessions::launch_command::runs_through_remote_wrapper;
 use crate::terminal::cli_agent_sessions::restore::{
     LaunchObservation, PersistedCLIAgentSession, SessionCommand, is_resumable_agent,
-    reported_session_id,
+    reported_session_id, reports_session_on_start,
 };
 use crate::terminal::cli_agent_sessions::restore_save::CLIAgentRestoreSaveScheduler;
 use crate::terminal::cli_agent_sessions::session_name::{
@@ -1188,6 +1191,13 @@ impl TerminalView {
             .map(|session| session.agent)
             .map(|agent| self.observe_cli_agent_launch(agent, ctx))
             .unwrap_or_default();
+        // Fork: the resume's agent command was handed to the shell and still runs, so an agent
+        // session detected in the pane now is the one that command started.
+        let resume_agent_command_running = self.awaiting_pending_command_completion
+            && matches!(
+                self.cli_agent_session_restore.in_flight_resume_step,
+                Some((ResumeStep::Agent, _))
+            );
         let state = &mut self.cli_agent_session_restore;
         if matches!(event, CLIAgentSessionsModelEvent::Ended { .. }) {
             // Whatever is registered now (if anything) is a different session instance. Ending
@@ -1252,9 +1262,19 @@ impl TerminalView {
                 }
                 RecoveryPhase::ResumePending => {
                     let restored = state.record.as_ref();
+                    let reported = reported_session_id(session);
                     let acknowledged = restored.is_some_and(|restored| {
                         restored.agent == session.agent
-                            && restored.session_id.as_deref() == reported_session_id(session)
+                            && (restored.session_id.as_deref() == reported
+                                // Fork: an agent that reports its session only with the first
+                                // prompt (agy) is confirmed by the resume command, which names
+                                // the session, having started it. Should the agent have opened
+                                // another session instead (agy starts a new conversation when it
+                                // can't find the one asked for), the id it reports with the
+                                // first prompt replaces the record then.
+                                || (reported.is_none()
+                                    && !reports_session_on_start(session.agent)
+                                    && resume_agent_command_running))
                     });
                     let live = if state.resume_starts_new_session {
                         // Fork: the new session shares nothing with the restored one but its
