@@ -19,7 +19,7 @@ if [ "${__CFBundleIdentifier:-}" = dev.warp.WarpOss ]; then problem="This runs i
 elif [ -z "$old" ]; then problem="Expected version 9.6, 9.7, 9.8 or 9.9 but found '$v' installed"
 elif [ "$n" != 20261217.125542 ]; then problem="builds/WarpOss-v10.0.app is missing or isn't the tested build (found '$n')"
 elif [ "$(git -C agy-hooks rev-parse HEAD 2>/dev/null)" != 838aaf29afb183baab6ee31908279f4cbb083e54 ]; then problem="The agy-hooks folder isn't on the tested hook version"
-elif [ "$(shasum -a 256 agy-tabs.py 2>/dev/null | cut -d' ' -f1)" != 388b669978aa27747ed5d97092efa3e1326d2fe897896d7b94dde4a8287a008a ]; then problem="agy-tabs.py is missing or isn't the tested version"
+elif [ "$(shasum -a 256 agy-tabs.py 2>/dev/null | cut -d' ' -f1)" != 30fe30c18215c489776f086fc7ab0163a1809bea8cbc3c2502af17fe96aa3885 ]; then problem="agy-tabs.py is missing or isn't the tested version"
 elif [ -e "backups/WarpOss-v$old.app" ] || [ -e backups/warp-before-v10.0.sqlite ]; then problem="A backup from an earlier try exists in backups/"
 elif [ ! -f "$DB" ]; then problem="The WarpOss database is missing"
 fi

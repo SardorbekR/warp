@@ -19,6 +19,8 @@ resumes it by hand:
   - shell session -> tab: that session's finished commands join WarpOss's saved blocks on the
     exact start and end time (both copied from the same block), all in one pane.
   - the pane's saved folder is the agy process's folder, and the pane has no agent record.
+A chat closed before WarpOss quit stays closed: its agy process went away while its shell kept
+running (seen twice, 2 s apart), or WarpOss's history shows its command finished.
 Reads WarpOss's database read-only while WarpOss runs; writes only in `apply`, after it quit.
 """
 import datetime
@@ -155,7 +157,7 @@ def capture_once(db_path):
     found = {}
     codex_tabs = []
     if not warposs:
-        return False, found, codex_tabs
+        return False, found, codex_tabs, set(table)
     db = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(db_path), uri=True, timeout=5)
     try:
         for pid, (ppid, ucomm, _) in table.items():
@@ -170,8 +172,8 @@ def capture_once(db_path):
             if ucomm == "codex":
                 codex_tabs.append(os.path.basename(cwd or "?"))
                 continue
-            entry = {"pid": pid, "cwd": cwd, "chat": None, "pane": None, "command": None,
-                     "why": None}
+            entry = {"pid": pid, "shell": ppid, "cwd": cwd, "chat": None, "pane": None,
+                     "command": None, "why": None, "closed": False}
             chats = {m.group(1) for m in (LOCK_RE.search(n) for n in open_files(pid)) if m}
             if len(chats) == 1 and TOKEN_RE.match(next(iter(chats))):
                 entry["chat"] = next(iter(chats))
@@ -185,7 +187,7 @@ def capture_once(db_path):
             found[pid] = entry
     finally:
         db.close()
-    return True, found, codex_tabs
+    return True, found, codex_tabs, set(table)
 
 
 def merge(found, seen, reading, now):
@@ -193,13 +195,14 @@ def merge(found, seen, reading, now):
         old = found.get(pid)
         # A reading taken while WarpOss quits may miss parts: keep the fuller one.
         if old is None or entry["pane"] or not old["pane"]:
+            entry["closed"] = bool(old and old["closed"])
             found[pid] = entry
         seen[pid] = now
 
 
 def capture(plan_path, db_path):
     try:
-        running, found, codex_tabs = capture_once(db_path)
+        running, found, codex_tabs, _ = capture_once(db_path)
     except sqlite3.Error as err:
         print("WarpOss's database couldn't be read (%s), so nothing was changed." % err)
         return 1
@@ -217,12 +220,15 @@ def capture(plan_path, db_path):
     sys.stdout.flush()
     waited = 0.0
     gone_at = None
+    # Readings in a row in which an agy had gone while its shell still ran: it was closed in its
+    # tab (/quit, Ctrl-C), not by the WarpOss quit, which ends the shell with it.
+    gone_shell_alive = {}
     try:
         while waited < WAIT_LIMIT_SECONDS:
             time.sleep(POLL_SECONDS)
             waited += POLL_SECONDS
             try:
-                running, reading, now_codex = capture_once(db_path)
+                running, reading, now_codex, live = capture_once(db_path)
             except sqlite3.Error:
                 continue
             if not running:
@@ -230,6 +236,13 @@ def capture(plan_path, db_path):
                 break
             merge(found, seen, reading, time.time())
             codex_tabs = now_codex or codex_tabs
+            for pid, entry in found.items():
+                if pid in live or entry["shell"] not in live:
+                    gone_shell_alive[pid] = 0
+                else:
+                    gone_shell_alive[pid] = gone_shell_alive.get(pid, 0) + 1
+                    if gone_shell_alive[pid] >= 2:
+                        entry["closed"] = True
     except KeyboardInterrupt:
         print("\nStopped. Nothing was changed.")
         return 130
@@ -285,7 +298,7 @@ def save(db, entry):
             "select count(*) from terminal_panes where instr(cli_agent_session, ?) > 0",
             (entry["chat"],)).fetchone()[0]
         if len(rows) != 1 or rows[0][2] or taken or not same_dir(rows[0][1], entry["cwd"]):
-            return "its tab changed before WarpOss quit"
+            return "its tab was closed or changed before WarpOss quit"
         changed = db.execute(
             "update terminal_panes set cli_agent_session = ? where id = ?"
             " and cli_agent_session is null",
@@ -307,6 +320,14 @@ def apply(plan_path, db_path):
               "it when you quit it).")
         return 0
     entries = plan.get("agy", [])
+    closed = [e for e in entries if e.get("closed")]
+    reopened = {e.get("chat") for e in entries if not e.get("closed")}
+    for e in closed:
+        if e.get("chat") and e["chat"] not in reopened:
+            print("The agy chat in %s was closed before WarpOss quit, so it stays closed. To open "
+                  "it again, run this in its tab: agy --conversation=%s"
+                  % (os.path.basename(e.get("cwd") or "?"), e["chat"]))
+    entries = [e for e in entries if not e.get("closed")]
     linked = [e for e in entries if e.get("chat") and e.get("pane") and e.get("command")]
     for _ in range(10):
         if not any(alive(e["pid"]) for e in linked):
@@ -349,7 +370,7 @@ def apply(plan_path, db_path):
 
 def check(db_path):
     """Read-only: what `capture` would find right now, without waiting for WarpOss to quit."""
-    running, found, codex_tabs = capture_once(db_path)
+    running, found, codex_tabs, _ = capture_once(db_path)
     print("WarpOss running: %s" % running)
     for e in found.values():
         print("agy pid %s in %s: chat %s, tab %s, history row %s%s" % (
