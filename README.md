@@ -21,8 +21,14 @@ running agy in `$TMPDIR/warposs-agy-hook` and removes those of agy processes tha
 
 It writes to the tab's terminal (`/dev/tty`). It stays silent outside Warp (no
 `WARP_CLI_AGENT_PROTOCOL_VERSION`), under `agy -p` (print mode), and when there is no terminal.
-It always prints `{}` and exits 0, so it never changes what agy does. No session id is sent, and
-semicolons and control characters are replaced, so WarpOss 9.3 reads every message whole.
+It always prints `{}` and exits 0, so it never changes what agy does. Semicolons and control
+characters are replaced, so WarpOss 9.3 reads every message whole.
+
+Both messages carry agy's `conversationId` as `session_id` and its `transcriptPath` as
+`transcript_path` (only when the id is a plain token and the path has no semicolon or control
+character). A WarpOss that resumes agy saves them with the tab and, after a restart, runs
+`agy --conversation=<id>` in the tab's folder: the command agy itself prints on `/quit`. Builds
+that don't resume agy ignore them. Helper agents' conversations are never sent.
 
 Not covered: agy has no hook for "waiting for your approval", so an approval prompt doesn't show
 as needs-you. (agy reports that state over OSC 7501, which WarpOss doesn't read yet.)

@@ -3,7 +3,7 @@
 #   bash test_hook.sh [path/to/warposs-agy-hook.sh]
 # Prints one line per check and "ALL n CHECKS PASSED" at the end; exits 1 on any failure.
 # Event sequences below are the ones agy 1.5.21 sent on Sardor's Mac (2026-12-02), including
-# runs with a helper agent (subagent).
+# runs with a helper agent (subagent). Payload fields as agy sent them on 2026-12-17 too.
 
 HOOK="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/warposs-agy-hook.sh}"
 [ -f "$HOOK" ] || { echo "missing $HOOK"; exit 1; }
@@ -66,7 +66,8 @@ expect_event() {
     if ! body=$(body_of_write); then bad "$1: no valid message written (wrote [$WROTE])"; return; fi
     if [ "$(printf '%s' "$body" | jq -r '.event')" != "$2" ]; then bad "$1: event is $(printf '%s' "$body" | jq -r '.event'), want $2"; return; fi
     if [ "$(printf '%s' "$body" | jq -r '.agent')" != "agy" ] || [ "$(printf '%s' "$body" | jq -r '.v')" != "1" ]; then bad "$1: agent/v wrong: $body"; return; fi
-    if printf '%s' "$body" | jq -e 'has("session_id")' >/dev/null; then bad "$1: must not send a session_id: $body"; return; fi
+    # A session id, when sent, is a plain token WarpOss can type into `agy --conversation=<id>`.
+    if printf '%s' "$body" | jq -e 'has("session_id") and (.session_id | test("^[A-Za-z0-9._:][A-Za-z0-9._:-]{0,127}$") | not)' >/dev/null; then bad "$1: unsafe session_id: $body"; return; fi
     if [ -n "${3:-}" ] && ! printf '%s' "$body" | jq -e "$3" >/dev/null 2>&1; then bad "$1: check $3 failed on $body"; return; fi
     ok "$1: sends $2"
 }
@@ -174,6 +175,46 @@ printf 'X\t1\t0\n' > "$STATE/999999"
 printf 'X\t1\t0\n' > "$STATE/$$"
 hook PreInvocation "$(pre P 0 "$PROMPT")"
 if [ ! -e "$STATE/999999" ] && [ -e "$STATE/$$" ] && [ -e "$STATE/k1" ]; then ok "ended agy's state removed, live ones kept"; else bad "state cleanup: $(ls "$STATE" | tr '\n' ' ')"; fi
+
+# ---- The conversation id, for resuming the chat after a restart ---------------------------
+UUID=19c6e01d-76b4-488b-ac27-c2dbdf7fbcae
+TPATH="/Users/me/.gemini/antigravity-cli/brain/$UUID/.system_generated/logs/transcript_full.jsonl"
+fresh_state
+hook PreInvocation "$(pre "$UUID" 0 "$PROMPT" | jq -c --arg t "$TPATH" '.transcriptPath = $t')"
+expect_event "prompt carries the conversation" prompt_submit '.session_id == "'"$UUID"'" and .transcript_path == "'"$TPATH"'"'
+hook Stop "$(stop "$UUID" true | jq -c --arg t "$TPATH" '.transcriptPath = $t')"
+expect_event "stop carries the conversation" stop '.session_id == "'"$UUID"'" and .transcript_path == "'"$TPATH"'"'
+hook Stop "$(stop "$UUID" false)"
+expect_event "stop with a helper still working carries the conversation" stop '.session_id == "'"$UUID"'" and .background_task_count == 1'
+# A helper agent's own conversation is never reported (its first call has no message of yours).
+fresh_state
+hook PreInvocation "$(pre P 0 "$PROMPT")"; expect_event "your conversation" prompt_submit '.session_id == "P"'
+hook PreInvocation "$(pre S 0 "")"; expect_silent "helper's first call"
+hook Stop "$(stop S true NO_TOOL_CALL "")"; expect_silent "helper's stop"
+hook Stop "$(stop P true)"; expect_event "your conversation's stop" stop '.session_id == "P"'
+# Switching conversations (/resume, /clear) reports the new one.
+hook PreInvocation "$(pre Q 0 "Start over")"; expect_event "switched conversation" prompt_submit '.session_id == "Q"'
+# No usable id: the message is still sent, without a session id or transcript.
+fresh_state
+hook PreInvocation "$(pre P 0 "$PROMPT" | jq -c 'del(.conversationId)')"
+expect_event "no conversationId" prompt_submit '(has("session_id") | not) and (has("transcript_path") | not)'
+for bad_id in "-r" "--dangerously" "a b" 'a;b' '$(whoami)' "x/../y" "$(head -c 129 /dev/zero | tr '\0' 'a')" "" ; do
+    fresh_state
+    hook PreInvocation "$(pre "$bad_id" 0 "$PROMPT")"
+    expect_event "unsafe conversation id [$(printf '%s' "$bad_id" | cut -c1-20)]" prompt_submit '(has("session_id") | not) and (has("transcript_path") | not)'
+done
+fresh_state
+hook PreInvocation "$(pre "$(head -c 128 /dev/zero | tr '\0' 'a')" 0 "$PROMPT")"
+expect_event "128-character id" prompt_submit '(.session_id | length) == 128'
+# A transcript path WarpOss couldn't use as it is is left out; the id is still sent.
+for bad_path in "/x/a;b.jsonl" "$(printf '/x/a\nb.jsonl')" "$(printf '/x/a\033b.jsonl')"; do
+    fresh_state
+    hook PreInvocation "$(pre "$UUID" 0 "$PROMPT" | jq -c --arg t "$bad_path" '.transcriptPath = $t')"
+    expect_event "odd transcript path" prompt_submit '.session_id == "'"$UUID"'" and (has("transcript_path") | not)'
+done
+fresh_state
+hook PreInvocation "$(pre "$UUID" 0 "$PROMPT" | jq -c '.transcriptPath = 5')"
+expect_event "transcript path that isn't text" prompt_submit '.session_id == "'"$UUID"'" and (has("transcript_path") | not)'
 
 # ---- Message content ----------------------------------------------------------------------
 fresh_state

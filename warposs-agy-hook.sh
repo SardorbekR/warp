@@ -12,6 +12,11 @@
 # Claude's replies with background work as done too); agy picking your message up again when the
 # helper reports back is not a new prompt, so the tab doesn't move, and its next Stop is sent.
 #
+# Both messages carry agy's conversation id as the session id (and its transcript path), so a
+# WarpOss that resumes agy can bring the tab's chat back after a restart with
+# `agy --conversation=<id>`, the command agy itself prints on /quit. Builds that don't resume agy
+# ignore it.
+#
 # It writes Warp's agent message (OSC 777, warp://cli-agent) straight to the tab's terminal. It
 # stays silent outside a Warp build, in `agy -p` (print mode, a command and not your session), and
 # when there is no terminal. It always prints {} and exits 0, so it never changes what agy does.
@@ -155,6 +160,18 @@ case "$EVENT" in
         ;;
 esac
 
+# The conversation this message belongs to, which WarpOss resumes after a restart. Only a plain
+# token is sent (agy uses UUIDs): one that could be read as a flag or isn't safe to type into a
+# shell is left out, and so is a transcript path WarpOss couldn't use as it is.
+SESSION_ID=""
+case "$CONV" in
+    '' | -* | *[!A-Za-z0-9._:-]*) ;;
+    *) [ "${#CONV}" -le 128 ] && SESSION_ID="$CONV" ;;
+esac
+TRANSCRIPT=""
+[ -n "$SESSION_ID" ] && TRANSCRIPT=$(field '.transcriptPath // empty | select(type == "string")
+    | select(explode | all(. >= 32 and . != 59 and (. < 127 or . >= 160)))')
+
 CWD=$(field '.cwd // .workspacePaths[0]? // empty')
 PROJECT=""
 [ -n "$CWD" ] && PROJECT=$(basename "$CWD")
@@ -178,7 +195,11 @@ BODY=$("$JQ" -nc \
     --arg query "$QUERY" \
     --arg error_type "$ERROR_TYPE" \
     --arg background "${BACKGROUND:-}" \
+    --arg session_id "$SESSION_ID" \
+    --arg transcript "$TRANSCRIPT" \
     '{v: $v, agent: $agent, event: $event, cwd: $cwd, project: $project}
+     + (if $session_id != "" then {session_id: $session_id} else {} end)
+     + (if $transcript != "" then {transcript_path: $transcript} else {} end)
      + (if $query != "" then {query: $query} else {} end)
      + (if $error_type != "" then {error_type: $error_type} else {} end)
      + (if $background != "" then {background_task_count: 1} else {} end)
